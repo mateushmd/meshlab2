@@ -59,6 +59,8 @@
           pkgs.libe57format pkgs.xercesc pkgs.stb pkgs.muparser pkgs.glm pkgs.nanoflann
           pkgs.fmt pkgs.qhull pkgs.jsoncpp pkgs.openblas pkgs.llvmPackages.openmp
           pkgs.vulkan-headers pkgs.vulkan-loader pkgs.libGL
+          pkgs.laszip                                      # plugins/io_las
+          pkgs.libpng pkgs.libjpeg pkgs.zlib               # external/texture-consolidation
         ];
         shellHook = ''
           export nanobind_DIR="$(python3 -m nanobind --cmake_dir)"
@@ -83,13 +85,25 @@
         if [ ! -f .gitmodules ] || [ ! -f CMakePresets.json ]; then
           echo "run this from the meshlab2 repo root" >&2; exit 1
         fi
-        missing=$(git submodule status | sed -n 's/^-[0-9a-f]* \([^ ]*\).*/\1/p')
-        if [ -z "$missing" ]; then
-          echo "submodules: all initialized"
-        else
-          echo "submodules: initializing" $missing
-          git submodule update --init -- $missing
-        fi
+        # Initialize only submodules that are not checked out ('-' in status), at any depth.
+        # Each one is initialized from its own parent repo, so already checked-out
+        # submodules are never reset or detached. quadwild-bimdf's nested submodules are
+        # skipped: some live on an unreachable server, and that plugin is built OFF.
+        qw=external/quadwild-bimdf
+        n=0
+        while :; do
+          missing=$(git submodule status --recursive 2>/dev/null \
+            | sed -n 's/^-[0-9a-f]* \([^ ]*\).*/\1/p' | grep -v "^$qw/" || true)
+          [ -z "$missing" ] && break
+          n=$((n + 1)); [ $n -gt 5 ] && { echo "submodules: still missing:" $missing >&2; exit 1; }
+          for m in $missing; do
+            parent=$(dirname "$m")
+            while [ "$parent" != . ] && [ ! -e "$parent/.git" ]; do parent=$(dirname "$parent"); done
+            echo "submodules: initializing $m"
+            git -C "$parent" submodule update --init -- "''${m#"$parent"/}"
+          done
+        done
+        echo "submodules: all initialized (nested ones of $qw skipped)"
       '';
 
       buildCmd = ''
@@ -98,9 +112,14 @@
         if [ ! -f build-nix/build.ninja ] || [ "''${1:-}" = --fresh ]; then
           cmake --fresh -S . -B build-nix -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DMESHLAB2_REQUIRE_VCPKG_DEPS=OFF \
             -DMESHLAB2_PLUGIN_FILTER_QUADWILD=OFF
+        elif [ ! -f build-nix/compile_commands.json ]; then
+          cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON build-nix   # trees configured before the flag
         fi
+        # clangd looks for compile_commands.json in the source root.
+        ln -sfn build-nix/compile_commands.json compile_commands.json
         cmake --build build-nix
       '';
     in {
