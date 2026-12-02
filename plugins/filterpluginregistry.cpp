@@ -119,6 +119,9 @@
 #if MESHLAB2_PLUGIN_FILTER_PLYMC_ENABLED
 #include "plugins/filter_plymc/plymcfilterplugin.h"
 #endif
+#if MESHLAB2_PLUGIN_FILTER_TEST_ENABLED
+#include "plugins/filter_test/testfilterplugin.h"
+#endif
 
 void registerBuiltinMeshFilterPlugins(MeshFilterPluginManager &pluginManager)
 {
@@ -238,5 +241,8 @@ void registerBuiltinMeshFilterPlugins(MeshFilterPluginManager &pluginManager)
 #endif
 #if MESHLAB2_PLUGIN_FILTER_PLYMC_ENABLED
     registerPlyMCFilterPlugin(pluginManager);
+#endif
+#if MESHLAB2_PLUGIN_FILTER_TEST_ENABLED
+    registerTestFilterPlugin(pluginManager);
 #endif
 }

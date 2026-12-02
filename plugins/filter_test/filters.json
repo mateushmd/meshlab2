@@ -1,0 +1,32 @@
+{
+  "pluginId": "meshlab2.filter.test",
+  "filters": [
+    {
+      "id": "create_super_ellipsoid",
+      "categories": ["Creation/Primitives"],
+      "name": "Create Super Ellipsoid",
+      "pythonName": "create_super_ellipsoid",
+      "shortDescription": "Creates a super ellipsoid.",
+      "longDescriptionMarkdown": "Creates a super ellipsoid, no secret.",
+      "tags": [
+        "create"
+      ],
+      "inputDomain": "None",
+      "outputDomain": "NewMeshes",
+      "inputRequirements": {},
+      "outputTag": "SuperEllipsoid",
+      "parameters": [
+        {
+          "id": "resolution",
+          "label": "Resolution",
+          "help": "Resolution of the super ellipsoid.",
+          "group": "main",
+          "type": "int",
+          "default": 64,
+          "min": 8,
+          "max": 256
+        }
+      ]
+    }
+  ]
+}

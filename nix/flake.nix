@@ -47,8 +47,16 @@
         };
       } "mkdir -p $out && cp -r $src/include $out/";
 
+      # clangd for editors started inside `nix develop`. compile_commands.json calls Nix's
+      # g++ wrapper; --query-driver lets clangd ask it for the libstdc++/glibc include paths,
+      # without which nothing (Qt included) resolves past the first #include <...>.
+      clangd = pkgs.writeShellScriptBin "clangd" ''
+        exec ${pkgs.clang-tools}/bin/clangd --query-driver='/nix/store/*-gcc-wrapper-*/bin/*' "$@"
+      '';
+
       devShell = pkgs.mkShell {
         nativeBuildInputs = [
+          clangd
           pkgs.cmake pkgs.ninja pkgs.pkg-config pkgs.git python
           qt.qttools qt.qtshadertools
         ];
