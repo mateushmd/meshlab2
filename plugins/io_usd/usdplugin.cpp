@@ -6,6 +6,7 @@
 
 #include "meshioplugin.h"
 #include "meshiopluginmanager.h"
+#include "meshscalars.h"
 
 #include <vcg/complex/algorithms/clean.h>
 #include <vcg/complex/algorithms/polygon_support.h>
@@ -65,16 +66,6 @@ QString ext(const QString &filename)
 }
 
 // ---- import ----------------------------------------------------------------------------------
-
-// The unit metersPerUnit names, when it names one of MeshLab's exactly (to a part in a million).
-LengthUnit unitFromMetersPerUnit(double metersPerUnit)
-{
-    for (const LengthUnits::Info &info : LengthUnits::all()) {
-        if (std::abs(metersPerUnit - info.meters) <= 1e-6 * info.meters)
-            return info.unit;
-    }
-    return LengthUnit::Unknown;
-}
 
 // How many values an array of the given interpolation holds on a mesh.
 size_t elementCount(tn::Interpolation interp, size_t points, size_t faces, size_t corners)
@@ -168,6 +159,8 @@ public:
     }
 
     bool averagedNormals() const { return m_averagedNormals; }
+    // How many prims the last walk read: layers of their own for runLayers, merged by run.
+    int placedCount() const { return m_placedCount; }
 
 private:
     struct MaterialInfo {
@@ -246,6 +239,7 @@ private:
                 QObject::tr("Reading USD prims...") + QStringLiteral("\r"));
         }
         m_t = nullptr;
+        m_placedCount = meshNodes + pointNodes + curveNodes;
         if (skippedInvisible > 0)
             m_messages << QObject::tr("skipped %1 invisible prim(s).").arg(skippedInvisible);
         if (skippedOther > 0)
@@ -635,14 +629,15 @@ private:
             }
             ref.fileName = asset.name;
         } else {
-            QString path = resolved;
-            if (QFileInfo(path).isRelative())
-                path = QFileInfo(m_filename).absoluteDir().filePath(path);
-            if (!QFileInfo::exists(path)) {
-                m_messages << QObject::tr("texture file not found: %1").arg(path);
+            bool guessed = false;
+            const QString path = findTextureFile(m_filename, resolved, &guessed);
+            if (path.isEmpty()) {
+                m_messages << QObject::tr("texture file not found: %1").arg(resolved);
                 return ref;
             }
-            path = QFileInfo(path).absoluteFilePath();
+            if (guessed)
+                m_messages << QObject::tr("texture '%1' was not where the file says; found '%2'.")
+                                  .arg(resolved, QDir::toNativeSeparators(path));
             asset.name = QFileInfo(path).fileName();
             asset.sourcePath = path;
             ref.fileName = asset.name;
@@ -688,6 +683,7 @@ private:
     QStringList &m_messages;
     Target *m_t = nullptr;   // the mesh being filled, during walk()
     bool m_averagedNormals = false;
+    int m_placedCount = 0;
     int m_texturedMaterials = 0;
     QSet<QString> m_droppedInputs;
     std::unique_ptr<ln::USDZReader> m_package;
@@ -978,19 +974,30 @@ void writeMaterial(ln::LayerBuilder &b, const std::string &path, const std::stri
 // from faux edges as PLY's exporter does (VISITED is scratch state, FF adjacency enabled for
 // the save), each face with its representative triangle's color and texture slot, and the
 // edges as polylines, one curve per chain (Clean::EdgeMeshChains), so that a polyline's
-// vertices stay shared when it is read back.
+// vertices stay shared when it is read back. The vertex scalars come by name, the current one
+// (currentName, which the mask may leave out) first.
 struct LayerArrays
 {
     bool faces = false, faceColors = false, translucent = false;
-    std::vector<float> points, normals, colors, opacities, scalars, vertexSt, wedgeSt;
+    std::vector<float> points, normals, colors, opacities, vertexSt, wedgeSt;
+    std::vector<std::pair<QString, std::vector<float>>> scalars;
     std::vector<int32_t> counts, indices, faceSlot;
     std::vector<float> curvePoints, curveColors;
     std::vector<int32_t> curveCounts;
 };
 
-LayerArrays gatherLayer(VCGMesh &mesh, int mask)
+LayerArrays gatherLayer(VCGMesh &mesh, int mask, const QString &currentName)
 {
     LayerArrays a;
+    std::vector<MeshScalars::VertexField> scalarFields;
+    if ((mask & M::IOM_VERTQUALITY) && !currentName.isEmpty()) {
+        a.scalars.emplace_back(currentName, std::vector<float>());
+        scalarFields.push_back(MeshScalars::vertexField(mesh, currentName, currentName));
+    }
+    for (const QString &name : MeshScalars::storedNames(mesh, MeshScalars::Element::Vertex)) {
+        a.scalars.emplace_back(name, std::vector<float>());
+        scalarFields.push_back(MeshScalars::vertexField(mesh, QString(), name));
+    }
     a.faces = mesh.FN() > 0;
     const bool polygons = a.faces && (mask & M::IOM_BITPOLYGONAL);
     const bool vertexColors = (mask & M::IOM_VERTCOLOR) != 0;
@@ -1012,8 +1019,8 @@ LayerArrays gatherLayer(VCGMesh &mesh, int mask)
             a.opacities.push_back(v.cC()[3] / 255.0f);
             a.translucent |= v.cC()[3] < 255;
         }
-        if (mask & M::IOM_VERTQUALITY)
-            a.scalars.push_back(v.cQ());
+        for (size_t k = 0; k < scalarFields.size(); ++k)
+            a.scalars[k].second.push_back(scalarFields[k](v));
         if (vertexTexCoords)
             a.vertexSt.insert(a.vertexSt.end(), { v.cT().U(), v.cT().V() });
     }
@@ -1152,7 +1159,7 @@ void writeLayer(ln::LayerBuilder &b, const MeshIOSceneLayerView &view, int mask,
 {
     VCGMesh &mesh = *view.mesh;
     const MeshIOTextureContext *context = view.textures;
-    const LayerArrays a = gatherLayer(mesh, mask);
+    const LayerArrays a = gatherLayer(mesh, mask, view.currentScalarNames[size_t(MeshScalars::Element::Vertex)]);
     const uint16_t uniform = ln::PropSlot::kFlagUniform;
     const bool surface = a.faces || a.curveCounts.empty();
     const std::string name = primName(view.label, QStringLiteral("Mesh"), taken);
@@ -1203,9 +1210,15 @@ void writeLayer(ln::LayerBuilder &b, const MeshIOSceneLayerView &view, int mask,
                 ln::Value::MakeFloatCompArray(wedge ? a.wedgeSt : a.vertexSt, ln::TypeId::Texcoord2f, 2), "texCoord2f[]");
             setInterpolation(b, "primvars:st", wedge ? "faceVarying" : "vertex");
         }
-        if (!a.scalars.empty()) {
-            addTyped(b, "primvars:scalar", ln::Value::MakeFloatArray(a.scalars), "float[]");
-            setInterpolation(b, "primvars:scalar", "vertex");
+        // Each vertex scalar as a primvar of its name, which other tools import as an attribute
+        // of that name: scalar_<name> for the names of the primvars written above, and so that
+        // no two meet, for the names that start that way.
+        for (const auto &[scalarName, values] : a.scalars) {
+            static const QStringList standard { "displayColor", "displayOpacity", "st" };
+            const bool escape = standard.contains(scalarName) || scalarName.startsWith(QLatin1String("scalar_"));
+            const std::string primvar = "primvars:" + (escape ? "scalar_" + scalarName : scalarName).toStdString();
+            addTyped(b, primvar, ln::Value::MakeFloatArray(values), "float[]");
+            setInterpolation(b, primvar, "vertex");
         }
 
         std::map<int, std::string> slotMaterial;
@@ -1334,12 +1347,14 @@ public:
         SceneImporter importer(filename, stage, result.scene, cb, context.messages);
         if (const int status = importer.run(mesh, outLoadMask, outMaterialSet))
             return status;
+        context.sceneLayerCount = importer.placedCount();
         UpAxisOption::apply(mesh, result.scene.up_axis == tn::RenderScene::UpAxis::Y, context);
         finishLoad(importer, stage, result, context);
         return 0;
     }
 
     bool holdsScenes(const QString &filename) const override { return canLoad(filename); }
+    bool savesScenes(const QString &filename) const override { return canSave(filename); }
 
     int loadScene(const QString &filename, std::vector<MeshIOSceneLayer> &layers, vcg::CallBackPos *cb,
         MeshIOLoadContext &context) const override
@@ -1352,21 +1367,7 @@ public:
         SceneImporter importer(filename, stage, result.scene, cb, context.messages);
         if (const int status = importer.runLayers(layers))
             return status;
-        // The prims keep their coordinates; turning a Y-up stage Z-up, when asked, is a
-        // rotation in front of every layer matrix.
-        if (result.scene.up_axis == tn::RenderScene::UpAxis::Y) {
-            if (UpAxisOption::requested(context)) {
-                QMatrix4x4 up;
-                up.rotate(90.0f, 1.0f, 0.0f, 0.0f);
-                for (MeshIOSceneLayer &layer : layers)
-                    layer.transform = up * layer.transform;
-                context.messages << QObject::tr("the file is Y-up and was rotated by +90 degrees about X to Z-up "
-                                                "in every layer matrix, as the Rotate Y-up to Z-up load option asks.");
-            } else {
-                context.messages << QObject::tr("the file is Y-up; its coordinates are kept as they are "
-                                                "(the Rotate Y-up to Z-up load option turns it Z-up).");
-            }
-        }
+        UpAxisOption::apply(layers, result.scene.up_axis == tn::RenderScene::UpAxis::Y, context);
         finishLoad(importer, stage, result, context);
         return 0;
     }
@@ -1385,6 +1386,7 @@ public:
         view.mask = options.mask;
         view.label = QFileInfo(filename).completeBaseName();
         view.textures = textureContext;
+        view.currentScalarNames = options.currentScalarNames;
         return writeStage(filename, { view }, options, cb, false);
     }
 
@@ -1517,7 +1519,7 @@ private:
             context.messages << QObject::tr("per-corner (faceVarying) normals were averaged per vertex.");
         const auto &meta = stage.GetMeta();
         const double metersPerUnit = meta.metersPerUnit_set ? result.scene.meters_per_unit : 0.01;
-        context.unit = unitFromMetersPerUnit(metersPerUnit);
+        context.unit = LengthUnits::fromMeters(metersPerUnit);
         if (!meta.metersPerUnit_set)
             context.messages << QObject::tr("the stage authors no metersPerUnit: centimeters, by the USD specification.");
         else if (context.unit == LengthUnit::Unknown)

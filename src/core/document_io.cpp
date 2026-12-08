@@ -1,4 +1,5 @@
 #include "document_internal.h"
+#include "meshscalars.h"
 #include "textureassociationutils.h"
 
 #include <QImageWriter>
@@ -11,6 +12,15 @@
 namespace {
 // A load refused because the document could not hold the layer precisely (originRefusal).
 constexpr int kErrLoadImprecise = -5;
+
+// MeshIOSaveOptions::currentScalarNames for a layer.
+std::array<QString, 3> currentScalarNamesToSave(const Document::MeshEntry &entry)
+{
+    std::array<QString, 3> names;
+    for (MeshScalars::Element element : MeshScalars::kElements)
+        names[size_t(element)] = MeshScalars::currentName(entry, element);
+    return names;
+}
 }
 
 using namespace DocumentInternal;
@@ -238,6 +248,12 @@ void Document::logLoadContext(const MeshIOLoadContext &context, const MeshIOPlug
     const QString fileName = QFileInfo(filename).fileName();
     for (const QString &message : context.messages)
         writeLog(tr("'%1': %2").arg(fileName, message), LogSource::Application);
+    if (context.sceneLayerCount > 1)
+        writeLog(tr("'%1' holds %2 meshes, merged into this layer: File > Import Layers reads each "
+                    "as a layer of its own, placed by its matrix.")
+                     .arg(fileName)
+                     .arg(context.sceneLayerCount),
+            LogSource::Application);
     if (context.options.isEmpty())
         return;
     QStringList used;
@@ -251,8 +267,8 @@ void Document::logLoadContext(const MeshIOLoadContext &context, const MeshIOPlug
         LogSource::Application);
 }
 
-Document::ImportedTextureInfo Document::prepareImportedMesh(
-    MeshEntry &entry, const QString &filename, int loadMask, const MeshIOMaterialSet &loadedMaterialSet)
+Document::ImportedTextureInfo Document::prepareImportedMesh(MeshEntry &entry, const QString &filename,
+    int loadMask, const MeshIOMaterialSet &loadedMaterialSet, const std::array<QString, 3> &currentScalarNames)
 {
     // Framework invariant: meshes entering the document from IO must not
     // retain deleted elements in storage.
@@ -260,7 +276,23 @@ Document::ImportedTextureInfo Document::prepareImportedMesh(
     vcg::tri::UpdateBounding<VCGMesh>::Box(entry.mesh);
     computeMissingNormals(entry.mesh, loadMask);
     entry.ioMask = loadMask;
-    entry.materialSet = normalizeMaterialSet(filename, loadedMaterialSet, entry.mesh);
+    // The names the file gives its current scalars. One that cannot name a scalar -- not an
+    // identifier, or an attribute's of the same element -- leaves the default name.
+    entry.currentScalarNames = {};
+    for (MeshScalars::Element element : MeshScalars::kElements) {
+        const QString &name = currentScalarNames[size_t(element)];
+        if (name.isEmpty() || !MeshScalars::hasCurrent(entry, element))
+            continue;
+        if (MeshScalars::isValidName(name) && !MeshScalars::nameInUse(entry.mesh, element, name))
+            MeshScalars::nameCurrent(entry, element, name);
+        else
+            writeLog(tr("'%1' names the %2 scalar in %3, but cannot name a scalar here: it is called %4.")
+                         .arg(name, MeshScalars::elementLabel(element), QFileInfo(filename).fileName(),
+                              QString::fromLatin1(MeshScalars::kDefaultName)),
+                LogSource::Application, LogLevel::Warning);
+    }
+    QStringList guesses;
+    entry.materialSet = normalizeMaterialSet(filename, loadedMaterialSet, entry.mesh, &guesses);
 
     // Texture names are resolved against the file, and the mesh keeps the resolved paths.
     ImportedTextureInfo info;
@@ -273,7 +305,7 @@ Document::ImportedTextureInfo Document::prepareImportedMesh(
         if (textureName.isEmpty())
             continue;
         info.declared.append(textureName);
-        const QString resolvedTexturePath = resolveTexturePath(filename, textureName);
+        const QString resolvedTexturePath = resolveTexturePath(filename, textureName, &guesses);
         info.resolved.append(resolvedTexturePath);
         entry.textureFileNames.append(textureName);
         entry.textureFilePaths.append(resolvedTexturePath);
@@ -304,6 +336,10 @@ Document::ImportedTextureInfo Document::prepareImportedMesh(
             entry.textureFilePaths.append(p);
         });
     }
+    // One line per guess, though the material set and the texture list may both name a texture.
+    guesses.removeDuplicates();
+    for (const QString &guess : std::as_const(guesses))
+        writeLog(tr("'%1': %2").arg(QFileInfo(filename).fileName(), guess), LogSource::Application, LogLevel::Warning);
     // Slot i's base color is image i, whatever order the importer listed them in.
     if (TextureAssociationUtils::enforceTextureNumbering(entry))
         writeLog(tr("'%1': its textures were put in material order, each material's base color first.")
@@ -453,7 +489,8 @@ int Document::loadMesh(const QString &filename, QString *errorMessage, const QSt
     const QString trimmedLabel = label.trimmed();
     entry->name = trimmedLabel.isEmpty() ? QFileInfo(filename).fileName() : trimmedLabel;
     entry->sourcePath = filename;
-    const ImportedTextureInfo textureInfo = prepareImportedMesh(*entry, filename, loadMask, loadedMaterialSet);
+    const ImportedTextureInfo textureInfo = prepareImportedMesh(*entry, filename, loadMask, loadedMaterialSet,
+        loadContext.currentScalarNames);
 
     recordMeshStored(*entry, filename, nullptr);
     adoptDirectoryOf(filename);
@@ -635,10 +672,12 @@ int Document::reloadMesh(int index, const MeshFilterParameterValues *options, QS
         return kErrLoadImprecise;
     }
     adoptFileOrigin(loadContext, sourcePath);
-    const ImportedTextureInfo textureInfo = prepareImportedMesh(staged, sourcePath, loadMask, loadedMaterialSet);
+    const ImportedTextureInfo textureInfo = prepareImportedMesh(staged, sourcePath, loadMask, loadedMaterialSet,
+        loadContext.currentScalarNames);
 
     deepCopyMesh(reloadedMesh, entry.mesh);
     entry.ioMask = staged.ioMask;
+    entry.currentScalarNames = staged.currentScalarNames;
     entry.loadOptions = loadOptions;
     // The name is the user's label, not the file's: reloading the contents keeps it.
     entry.sourcePath = sourcePath;
@@ -839,6 +878,7 @@ int Document::saveMesh(int index, const QString &filename, const MeshIOSaveOptio
     saveOptions.unit = m_unit;
     saveOptions.origin = m_origin.value_or(vcg::Point3d(0, 0, 0));
     saveOptions.mask = maskToSave(entry, saveOptions.mask, plugin->saveMaskCapability(normalizedFilename));
+    saveOptions.currentScalarNames = currentScalarNamesToSave(entry);
     const int err = plugin->save(
         normalizedFilename,
         entry.mesh,
@@ -1095,6 +1135,12 @@ bool Document::holdsScenes(const QString &filename) const
     return plugin && plugin->holdsScenes(filename);
 }
 
+bool Document::savesScenes(const QString &filename) const
+{
+    const MeshIOPlugin *plugin = m_pluginManager ? m_pluginManager->pluginForSave(filename) : nullptr;
+    return plugin && plugin->savesScenes(filename);
+}
+
 int Document::importLayers(const QString &filename, QString *errorMessage, const MeshFilterParameterValues &options)
 {
     const auto fail = [&](const QString &why, int code) {
@@ -1167,7 +1213,8 @@ int Document::importLayers(const QString &filename, QString *errorMessage, const
         entry->visible = layer.visible;
         entry->name = uniqueMeshName(layer.label.trimmed().isEmpty() ? QFileInfo(filename).completeBaseName()
                                                                      : layer.label.trimmed());
-        const ImportedTextureInfo textureInfo = prepareImportedMesh(*entry, filename, layer.loadMask, layer.materialSet);
+        const ImportedTextureInfo textureInfo = prepareImportedMesh(*entry, filename, layer.loadMask, layer.materialSet,
+            layer.currentScalarNames);
         const int index = meshCount();
         m_meshes.push_back(std::move(entry));
         refreshMeshPolygonFaceCount(index);
@@ -1198,8 +1245,8 @@ int Document::exportVisibleLayers(const QString &filename, QString *errorMessage
         return code;
     };
     const MeshIOPlugin *plugin = m_pluginManager->pluginForSave(filename);
-    if (!plugin || !plugin->holdsScenes(filename))
-        return fail(tr(".%1 files hold no scene of layers").arg(QFileInfo(filename).suffix().toLower()), -1);
+    if (!plugin || !plugin->savesScenes(filename))
+        return fail(tr(".%1 files cannot be written as a scene of layers").arg(QFileInfo(filename).suffix().toLower()), -1);
 
     // What each visible layer hands the exporter, as saveMesh prepares it for one; the texture
     // lists live here for as long as the views point at them.
@@ -1222,6 +1269,7 @@ int Document::exportVisibleLayers(const QString &filename, QString *errorMessage
         views[k].transform = entry.transform;
         views[k].label = entry.name;
         views[k].textures = &contexts[k];
+        views[k].currentScalarNames = currentScalarNamesToSave(entry);
     }
     MeshIOSaveOptions options;
     options.unit = m_unit;

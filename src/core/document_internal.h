@@ -49,6 +49,7 @@ struct MeshLabProjectMeshEntry {
     QString sourcePath;
     QMatrix4x4 transform;
     bool hasTransform = false;
+    bool visible = true;
 };
 
 struct MeshLabProjectPlaneEntry {
@@ -100,14 +101,19 @@ bool parseMeshLabProjectFile(
     LengthUnit &unit,
     std::optional<vcg::Point3d> &origin,
     QString &errorMessage);
-QString resolveTexturePath(const QString &meshFilePath, const QString &declaredTextureName);
+// A texture name resolved against the mesh file (findTextureFile, which may guess); when no file
+// is found, where the name says. Each guess is described in guesses, for the log.
+QString resolveTexturePath(const QString &meshFilePath, const QString &declaredTextureName,
+    QStringList *guesses = nullptr);
 MeshIOMaterialTextureRef normalizeMaterialTextureRef(
     const QString &meshFilePath,
-    const MeshIOMaterialTextureRef &src);
+    const MeshIOMaterialTextureRef &src,
+    QStringList *guesses = nullptr);
 MeshIOMaterialSet normalizeMaterialSet(
     const QString &meshFilePath,
     const MeshIOMaterialSet &src,
-    const VCGMesh &mesh);
+    const VCGMesh &mesh,
+    QStringList *guesses = nullptr);
 std::vector<MeshIOTextureAsset> buildTextureAssetsFromLegacyAssociation(
     const QStringList &textureFileNames,
     const QStringList &textureFilePaths,

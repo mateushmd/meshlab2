@@ -367,6 +367,7 @@ const QHash<QString, QString> &expectedRefusals()
         // Needs principal curvature directions, which no rung stores: another filter computes them.
         {QStringLiteral("transfer_curvature_directions_from_vertex_to_face"), QStringLiteral("needs vertex curvature directions (FilterTests::principalCurvatureDirectionsPerFaceAndTransfers drives it)")},
         {QStringLiteral("transfer_curvature_directions_from_face_to_vertex"), QStringLiteral("needs face curvature directions (FilterTests::principalCurvatureDirectionsPerFaceAndTransfers drives it)")},
+        {QStringLiteral("sample_point_cloud_by_plane_structuring_cgal"), QStringLiteral("needs the vertex scalar `plane`, which Compute Point Cloud Planes by Efficient RANSAC writes and no rung carries (FilterTests::cgalPointSetProcessingStage3 drives it)")},
         {QStringLiteral("colorize_texture_by_principal_directions_line_integral_convolution"), QStringLiteral("needs curvature directions and texture coordinates together (FilterTests::textureSignalProcessingColorizesByPrincipalDirections drives it)")},
 
         // Needs a parameter no default can give.
@@ -377,7 +378,13 @@ const QHash<QString, QString> &expectedRefusals()
 
         // Needs a value no default can supply: a formula, a name, a viewport.
         {QStringLiteral("rename_current_mesh_layer"),                      QStringLiteral("needs a new name")},
+        {QStringLiteral("rename_scalar"),                                  QStringLiteral("needs the new name (FilterTests::namedScalarsAreKeptSwappedAndUndone drives it)")},
+        {QStringLiteral("set_current_scalar"),                             QStringLiteral("needs the name of a scalar that is not current, which no rung holds (FilterTests::namedScalarsAreKeptSwappedAndUndone drives it)")},
         {QStringLiteral("project_vertices_onto_line_of_sight"),            QStringLiteral("needs an attribute name")},
+        {QStringLiteral("create_bas_relief_cignoni"), QStringLiteral("needs a camera state (FilterTests::basReliefCreatesAClosedPlate drives it)")},
+        {QStringLiteral("create_bas_relief_weyrich"), QStringLiteral("needs a camera state (FilterTests::basReliefCreatesAClosedPlate drives it)")},
+        {QStringLiteral("create_bas_relief_kerber_range"), QStringLiteral("needs a camera state (FilterTests::basReliefCreatesAClosedPlate drives it)")},
+        {QStringLiteral("create_bas_relief_kerber_gradient"), QStringLiteral("needs a camera state (FilterTests::basReliefCreatesAClosedPlate drives it)")},
         {QStringLiteral("select_by_screen_rectangle"),                     QStringLiteral("needs a live camera state")},
         {QStringLiteral("select_by_screen_polygon"),                       QStringLiteral("needs a live camera state (FilterTests::polygonSelectionTakesWhatTheLassoEncloses drives it)")},
         {QStringLiteral("create_polyline_from_geodesic_path"),             QStringLiteral("needs two distinct endpoints; both default to the origin (FilterTests::geodesicPathFollowsMeshEdgesBetweenTwoPoints drives it)")},

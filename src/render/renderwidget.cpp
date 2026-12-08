@@ -6,11 +6,13 @@
 #include "colormap.h"
 #include "document.h"
 #include "interactivetool.h"
+#include "meshscalars.h"
 #include "toolstrip.h"
 #include "qualityrange.h"
 #include "clipplane.h"
 #include "renderoverlaypanel.h"
 #include "viewaxisgizmo.h"
+#include "environmentmap.h"
 #include "lightgizmo.h"
 #include "viewgridlayout.h"
 #include <wrap/io_trimesh/io_mask.h>
@@ -45,6 +47,7 @@
 #include <QVector3D>
 #include <QVector4D>
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <cmath>
 #include <limits>
@@ -271,6 +274,18 @@ QualityElement histogramQualityElement(const Document::MeshEntry &entry, Quality
         return ifPresent(QualityElement::Edge);
     }
     return QualityElement::None;
+}
+
+// The name of the scalar `element` stands for: the current one of that element.
+QString qualityScalarName(const Document::MeshEntry &entry, QualityElement element)
+{
+    switch (element) {
+    case QualityElement::Vertex: return MeshScalars::currentName(entry, MeshScalars::Element::Vertex);
+    case QualityElement::Face: return MeshScalars::currentName(entry, MeshScalars::Element::Face);
+    case QualityElement::Edge: return MeshScalars::currentName(entry, MeshScalars::Element::Edge);
+    case QualityElement::None: break;
+    }
+    return {};
 }
 
 // The finite and non-finite values of one scalar, of the live elements; the range and the
@@ -1470,10 +1485,18 @@ CameraShot RenderWidget::cameraShotForViewport(const QSize &pixelSize) const
     return CameraShot::fromVcgShot(shot);
 }
 
+bool RenderWidget::canCaptureSnapshotDepth() const
+{
+    return m_viewMode == ViewMode::Scene3D
+        && m_renderSettings.layerArrangement != LayerArrangement::Grid;
+}
+
 QImage RenderWidget::renderOffscreenToImage(
     const QSize &pixelSize,
     bool transparentBackground,
-    QString *errorMessage)
+    QString *errorMessage,
+    SnapshotDepth *depth,
+    bool includeNormals)
 {
     auto fail = [&](const QString &msg) {
         if (errorMessage)
@@ -1483,6 +1506,9 @@ QImage RenderWidget::renderOffscreenToImage(
 
     if (pixelSize.width() <= 0 || pixelSize.height() <= 0)
         return fail(tr("Invalid snapshot resolution"));
+
+    if (depth && !canCaptureSnapshotDepth())
+        return fail(tr("Depth export requires a single 3D view."));
 
     const QSize oldFixedSize = fixedColorBufferSize();
 
@@ -1509,13 +1535,56 @@ QImage RenderWidget::renderOffscreenToImage(
     loop.exec();
     QObject::disconnect(frameConn);
 
+    // grabFramebuffer renders and completes its QRhi offscreen frame synchronously.
+    // Request the geometry readback in that frame, alongside the color readback.
+    QRhiReadbackResult geometry;
+    m_snapshotDepthReadback = depth ? &geometry : nullptr;
+    m_snapshotNormals = depth && includeNormals;
     QImage result = grabFramebuffer();
+    m_snapshotDepthReadback = nullptr;
+    m_snapshotNormals = false;
 
     setFixedColorBufferSize(oldFixedSize);
     update();
 
     if (result.isNull())
         return fail(tr("Render target capture failed"));
+    if (depth) {
+        constexpr qsizetype pixelBytes = 4 * sizeof(float);
+        const qsizetype pixelCount = qsizetype(pixelSize.width()) * pixelSize.height();
+        if (result.size() != pixelSize || geometry.pixelSize != pixelSize
+            || geometry.format != QRhiTexture::RGBA32F || geometry.data.size() != pixelCount * pixelBytes)
+            return fail(tr("The graphics device could not read back the depth image."));
+
+        SnapshotDepth captured;
+        captured.mask = QImage(pixelSize, QImage::Format_Grayscale8);
+        if (captured.mask.isNull())
+            return fail(tr("Could not allocate the depth mask."));
+        captured.values.resize(size_t(pixelCount));
+        if (includeNormals)
+            captured.normals.resize(size_t(pixelCount) * 3);
+        const int width = pixelSize.width();
+        const int height = pixelSize.height();
+        const bool flip = m_rhi->isYUpInFramebuffer();
+        for (int y = 0; y < height; ++y) {
+            const qsizetype sourceRow = flip ? height - 1 - y : y;
+            const char *row = geometry.data.constData() + sourceRow * width * pixelBytes;
+            uchar *mask = captured.mask.scanLine(y);
+            for (int x = 0; x < width; ++x) {
+                float pixel[4];
+                std::memcpy(pixel, row + x * pixelBytes, pixelBytes);
+                const size_t index = size_t(y) * width + x;
+                captured.values[index] = pixel[3];
+                if (includeNormals)
+                    std::copy_n(pixel, 3, captured.normals.data() + index * 3);
+                // Geometry has a unit normal in a normal capture, or a nonzero
+                // logarithm whenever linear depth is zero in a depth-only capture.
+                mask[x] = std::any_of(std::begin(pixel), std::end(pixel),
+                                      [](float value) { return value != 0.0f; }) ? 255 : 0;
+            }
+        }
+        *depth = std::move(captured);
+    }
     // While the capture flag is still set, so the tiles come out as they were rendered.
     paintTileCaptions(result);
 
@@ -2167,6 +2236,10 @@ void RenderWidget::createOverlayButtons()
                 dst.fillColor      = meshSettings.fillColor;
                 dst.fillLighting   = meshSettings.fillLighting;
                 dst.fillBackfaceCulling = meshSettings.fillBackfaceCulling;
+                dst.fillBackLighting = meshSettings.fillBackLighting;
+                dst.fillTextureNearestSampling = meshSettings.fillTextureNearestSampling;
+                dst.fillOpacity    = meshSettings.fillOpacity;
+                dst.fillTransparency = meshSettings.fillTransparency;
                 dst.fillMaterial   = meshSettings.fillMaterial;
                 dst.fillPlain      = meshSettings.fillPlain;
                 dst.fillPbr        = meshSettings.fillPbr;
@@ -2522,8 +2595,38 @@ void RenderWidget::layoutOverlayButtons()
 
 void RenderWidget::showLightGizmo()
 {
+    if (m_environmentDragActive) {
+        // Computed on first use and kept by the registry; normally already there, as the PBR
+        // fill that makes the drag turn the environment needed it to be drawn.
+        EnvironmentRegistry &registry = EnvironmentRegistry::instance();
+        const QString id = registry.resolve(m_renderSettings.environmentId);
+        const std::shared_ptr<const EnvironmentLighting> lighting =
+            id.isEmpty() ? nullptr : registry.lighting(id);
+        m_lightGizmo->setEnvironment(lighting.get(), viewToEnvironment(m_trackball.viewMatrix()),
+                                     std::exp2(m_renderSettings.environmentExposure));
+        return;
+    }
     m_lightGizmo->setLight(m_lightRotation.rotatedVector(QVector3D(0.0f, 0.0f, 1.0f)),
                            renderModeForMesh(m_doc ? m_doc->currentMeshIndex() : -1).fillBackLighting);
+}
+
+QQuaternion RenderWidget::lightDragRotation(const QPointF &delta) const
+{
+    const float r = float(qMin(qMax(1, width()), qMax(1, height()))) * 0.5f;
+    // The axis is perpendicular to the delta, in view space (y up, so the pixel dy changes
+    // sign): what is turned follows the cursor, as the trackball turns the model under it.
+    QVector3D axis(float(delta.y()) / r, float(delta.x()) / r, 0.0f);
+    const float angle = axis.length() * 90.0f; // degrees
+    if (angle <= 1e-5f)
+        return QQuaternion();
+    return QQuaternion::fromAxisAndAngle(axis.normalized(), angle);
+}
+
+bool RenderWidget::lightDragTurnsEnvironment(Qt::KeyboardModifiers modifiers) const
+{
+    const bool pbr = m_doc
+        && renderModeForMesh(m_doc->currentMeshIndex()).fillMaterial == FillMaterial::Pbr;
+    return pbr != bool(modifiers & Qt::AltModifier);
 }
 
 // The gizmo drag is fed through the same ViewTrackball arcball as a viewport
@@ -2991,8 +3094,42 @@ void RenderWidget::updateDecoratorInfoOverlay()
     layoutOverlayButtons();
 }
 
+void RenderWidget::syncFixedRangeToScalarName()
+{
+    if (!m_doc)
+        return;
+    const int meshIndex = m_doc->currentMeshIndex();
+    if (meshIndex < 0 || meshIndex >= m_doc->meshCount())
+        return;
+    const Document::MeshEntry &entry = m_doc->mesh(meshIndex);
+    const QString name = qualityScalarName(
+        entry, histogramQualityElement(entry, m_renderSettings.qualityHistogramSource));
+    // No scalar shown: whatever is fixed stays with the last one that was.
+    if (name.isEmpty() || name == m_fixedRangeScalarName)
+        return;
+    const QString previous = std::exchange(m_fixedRangeScalarName, name);
+    // The first scalar seen takes the range as the settings have it, from a project or the
+    // preferences: there is nothing it could have been set for before.
+    if (previous.isEmpty())
+        return;
+    m_fixedRangesByScalar[previous] = { m_renderSettings.qualityHistogramFixedRange,
+                                        m_renderSettings.qualityHistogramMin,
+                                        m_renderSettings.qualityHistogramMax };
+    RenderSettings next = m_renderSettings;
+    const auto it = m_fixedRangesByScalar.find(name);
+    next.qualityHistogramFixedRange = it != m_fixedRangesByScalar.end() && it->second.fixed;
+    if (it != m_fixedRangesByScalar.end()) {
+        next.qualityHistogramMin = it->second.minV;
+        next.qualityHistogramMax = it->second.maxV;
+    }
+    if (next != m_renderSettings)
+        setRenderSettings(next);
+}
+
 void RenderWidget::updateQualityHistogramOverlay()
 {
+    // Before anything reads the range, the histogram or not: the shaders map through it too.
+    syncFixedRangeToScalarName();
     // Refresh the sibling decorator-info overlay on the same triggers.
     updateDecoratorInfoOverlay();
     if (!m_qualityHistogramOverlayLabel)
@@ -3158,11 +3295,19 @@ void RenderWidget::updateQualityHistogramOverlay()
     const float qMax = m_qualityHistogram.maxQ;
     const float qRange = qMax - qMin;
 
-    int top = 8;
+    // The scalar's name on top: with several per element, the bars alone do not say which.
+    const QString scalarName = qualityScalarName(entry, m_qualityHistogram.element);
+    int top = 8 + (scalarName.isEmpty() ? 0 : valueFm.height() + 4);
     int bottom = 10;
     if (h - top - bottom < 24) {
         top = 8;
         bottom = 8;
+    }
+    if (top > 8) {
+        p.setFont(valueFont);
+        p.setPen(QColor(225, 225, 225, 230));
+        p.drawText(QRect(10, 6, w - 20, valueFm.height()), Qt::AlignLeft | Qt::AlignVCenter,
+                   valueFm.elidedText(scalarName, Qt::ElideMiddle, w - 20));
     }
 
     const int targetTickCount = std::clamp((h - top - bottom) / (valueFm.height() + 2) + 1, 3, 14);
@@ -3271,8 +3416,8 @@ void RenderWidget::updateQualityHistogramOverlay()
                                                                                     : tr("Per-edge");
     m_qualityHistogramOverlayLabel->setPixmap(pm);
     m_qualityHistogramOverlayLabel->setToolTip(
-        tr("%1 scalar distribution\nsamples: %2\nrange: [%3, %4]")
-            .arg(sourceName)
+        tr("%1 scalar '%2' distribution\nsamples: %3\nrange: [%4, %5]")
+            .arg(sourceName, scalarName)
             .arg(m_qualityHistogram.sampleCount)
             .arg(m_qualityHistogram.minQ, 0, 'g', 8)
             .arg(m_qualityHistogram.maxQ, 0, 'g', 8));
@@ -3800,15 +3945,19 @@ void RenderWidget::mousePressEvent(QMouseEvent *e)
         e->accept();
         return;
     }
-    // Ctrl+Shift+Left → rotate headlight
+    // Ctrl+Shift+Left → rotate the headlight, or turn the environment where that is what
+    // lights the current layer; Alt swaps the two.
     if (e
         && e->button() == Qt::LeftButton
         && (e->modifiers() & Qt::ShiftModifier)
         && (e->modifiers() & Qt::ControlModifier)) {
         m_lightDragActive = true;
+        m_environmentDragActive = lightDragTurnsEnvironment(e->modifiers());
         m_lightDragLastPos = e->position();
         showLightGizmo();
-        showInteractionStatusOverlay(tr("Rotating light — Ctrl+Shift+drag"));
+        showInteractionStatusOverlay(m_environmentDragActive
+                                         ? tr("Turning the environment — Ctrl+Shift+drag")
+                                         : tr("Rotating light — Ctrl+Shift+drag"));
         e->accept();
         return;
     }
@@ -3941,6 +4090,7 @@ void RenderWidget::mouseReleaseEvent(QMouseEvent *e)
     }
     if (m_lightDragActive && e && e->buttons() == Qt::NoButton) {
         m_lightDragActive = false;
+        m_environmentDragActive = false;
         m_lightGizmo->fadeOut();
         update();
     }
@@ -4019,23 +4169,20 @@ void RenderWidget::mouseMoveEvent(QMouseEvent *e)
             const QPointF pos = e->position();
             const QPointF delta = pos - m_lightDragLastPos;
             m_lightDragLastPos = pos;
-            if (!delta.isNull()) {
-                // Map pixel delta to rotation: treat the widget as a trackball of radius min(w,h)/2
-                const float r = float(qMin(qMax(1, width()), qMax(1, height()))) * 0.5f;
-                const float dx = float(delta.x()) / r;
-                const float dy = float(delta.y()) / r;
-                // Rotation axis is perpendicular to delta, in view space (y up, so the pixel
-                // dy changes sign): the light follows the cursor, as the trackball turns the
-                // model under it.
-                QVector3D axis(dy, dx, 0.0f);
-                const float angle = axis.length() * 90.0f; // degrees
-                if (angle > 1e-5f) {
-                    axis.normalize();
-                    const QQuaternion delta3d = QQuaternion::fromAxisAndAngle(axis, angle);
-                    m_lightRotation = (delta3d * m_lightRotation).normalized();
-                    showLightGizmo();
-                    update();
-                }
+            const QQuaternion turn = lightDragRotation(delta);
+            if (!turn.isIdentity() && m_environmentDragActive) {
+                // The turn is in view space and the orientation in the scene's: conjugated by
+                // the view's rotation, so the environment turns on screen as the light does.
+                const QQuaternion view = viewRotation(m_trackball.viewMatrix());
+                RenderSettings next = m_renderSettings;
+                next.environmentOrientation =
+                    (view.inverted() * turn * view * next.environmentOrientation).normalized();
+                setRenderSettings(next);
+                showLightGizmo();
+            } else if (!turn.isIdentity()) {
+                m_lightRotation = (turn * m_lightRotation).normalized();
+                showLightGizmo();
+                update();
             }
         }
         e->accept();

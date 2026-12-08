@@ -10,7 +10,7 @@ if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 15.0)
 endif()
 
-project(MeshLab2 LANGUAGES CXX)
+project(MeshLab2 LANGUAGES C CXX)
 
 # Core, Plugins and every plugin library depend on each other: Document's constructor
 # calls the registries in MeshLab2Plugins, which pull in plugin objects, which use more
@@ -56,7 +56,7 @@ set(MESHLAB2_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 # Product identity, single source of truth for the macOS bundle (see
 # resources/Info.plist.in) and anywhere else the app names itself.
 # Version follows the MeshLab date scheme (YYYY.MM); CI may override it.
-set(MESHLAB2_VERSION "2026.11.1" CACHE STRING "Product version, YYYY.MM")
+set(MESHLAB2_VERSION "2026.12" CACHE STRING "Product version, YYYY.MM")
 set(MESHLAB2_BUNDLE_NAME "MeshLab")
 # Deliberately distinct from classic MeshLab's com.vcg.meshlab so both can be
 # installed side by side. Changing this invalidates code-signing identity and
@@ -78,6 +78,29 @@ set(QT_NO_PRIVATE_MODULE_WARNING ON)
 if (MSVC)
     add_compile_options(/bigobj)
 endif()
+
+# GCC needs about twice the memory clang does for the same template-heavy file. Four filter
+# plugins stand out (peak memory of one compile, GCC 16, measured 2026-12-07): trueform 11.4 GB,
+# cgal 7.4, meshing 3.0, igl 2.8 for its largest file; everything else is under 2 GB. The Linux
+# CI runner has 16 GB for four parallel jobs, and trueform alone compiles for seven minutes, so
+# three more files starting beside it -- igl's, once the build reached them -- ran it out of
+# memory, which the runner reports only as exit 137 and a lost log. Call this on such a target:
+# the heavy ones share a pool of one compile (Ninja), so they never run together, and GCC
+# collects its garbage sooner, which cuts the peak by about a third (trueform 7.8 GB, cgal 6.2)
+# for a few percent of compile time and changes nothing in the code it generates. Other
+# compilers and generators are left as they were.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS meshlab2_heavy=1)
+endif()
+function(meshlab2_heavy_target target)
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set_property(TARGET ${target} PROPERTY JOB_POOL_COMPILE meshlab2_heavy)
+        # SHELL: keeps each --param with its value; CMake would drop the second --param
+        # as a repeat of the first.
+        target_compile_options(${target} PRIVATE
+            "SHELL:--param ggc-min-expand=20" "SHELL:--param ggc-min-heapsize=32768")
+    endif()
+endfunction()
 
 option(MESHLAB2_REQUIRE_VCPKG_DEPS "Require vcpkg toolchain for non-Qt external dependencies" ON)
 option(MESHLAB2_MATH_HELP "Render LaTeX formulas in filter help" ON)
@@ -152,7 +175,7 @@ if(UNIX AND NOT APPLE)
     set(OpenGL_GL_PREFERENCE LEGACY)
 endif()
 
-find_package(Qt6 6.11 REQUIRED COMPONENTS Widgets GuiPrivate ShaderTools Test)
+find_package(Qt6 6.11 REQUIRED COMPONENTS Widgets GuiPrivate ShaderTools Test Network)
 
 if(MESHLAB2_MATH_HELP)
     find_package(Qt6 6.11 REQUIRED COMPONENTS Xml)
@@ -207,6 +230,7 @@ if(MESHLAB2_PYTHON_CONSOLE OR MESHLAB2_PYTHON_WHEEL)
 endif()
 
 add_library(MeshLab2Core STATIC
+    src/core/assetfolders.h src/core/assetfolders.cpp
     src/core/camerashot.h src/core/camerashot.cpp
     src/core/document.h src/core/document.cpp
     src/core/document_internal.h src/core/document_internal.cpp
@@ -224,6 +248,7 @@ add_library(MeshLab2Core STATIC
     src/core/headlessrendercontext.h src/core/headlessrendercontext.cpp
     src/core/helperprocess.h src/core/helperprocess.cpp
     src/core/memorypressuremonitor.h src/core/memorypressuremonitor.cpp
+    src/core/meshscalars.h src/core/meshscalars.cpp
     src/core/filterparam.h src/core/filterparam.cpp
     src/core/filedialogdirectory.h src/core/filedialogdirectory.cpp
     src/core/textureassociationutils.h src/core/textureassociationutils.cpp
@@ -239,12 +264,14 @@ add_library(MeshLab2Core STATIC
     src/core/preferences.h src/core/preferences.cpp
     src/core/processmemoryinfo.h src/core/processmemoryinfo.cpp
     src/plugins/filterdescriptorloader.h src/plugins/filterdescriptorloader.cpp
+    src/plugins/alignmentlayers.h src/plugins/alignmentlayers.cpp
     src/plugins/selectionscope.h src/plugins/selectionscope.cpp
     src/plugins/meshfilterplugin.h src/plugins/meshfilterplugin.cpp
     src/plugins/meshfilterpluginmanager.h src/plugins/meshfilterpluginmanager.cpp
     src/plugins/meshioplugin.h src/plugins/meshioplugin.cpp
     src/plugins/meshiopluginmanager.h src/plugins/meshiopluginmanager.cpp
     src/render/colormap.h src/render/colormap.cpp
+    src/render/environmentmap.h src/render/environmentmap.cpp
     src/render/linerenderer.h src/render/linerenderer.cpp
     src/render/meshgpuresourcecache.h src/render/meshgpuresourcecache.cpp
     src/render/renderingsettings.h
@@ -348,6 +375,7 @@ qt_add_executable(MeshLab2
     src/ui/filterpluginsinfodialog.h src/ui/filterpluginsinfodialog.cpp
     src/ui/meshsaveoptionsdialog.h src/ui/meshsaveoptionsdialog.cpp
     src/ui/snapshotdialog.h src/ui/snapshotdialog.cpp
+    src/ui/updatecheck.h src/ui/updatecheck.cpp
     src/render/renderwidget.h src/render/renderwidget.cpp
     src/render/renderwidget_internal.h
     src/render/renderwidget_modes.cpp
@@ -384,6 +412,25 @@ set_target_properties(MeshLab2 PROPERTIES
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${MESHLAB2_VERSION}"
     MACOSX_BUNDLE_BUNDLE_VERSION "${MESHLAB2_VERSION}"
 )
+
+# The shipped environment maps and their catalogue, where AssetFolders::shippedDir looks:
+# the bundle's Resources on macOS, beside the executable elsewhere (the packaging scripts copy
+# that folder along). Files, not Qt resources, so that the executable stays small and the
+# user's own maps are handled the same way.
+file(GLOB MESHLAB2_ENVIRONMENT_FILES CONFIGURE_DEPENDS
+    "${MESHLAB2_SOURCE_DIR}/environments/*.hdr"
+    "${MESHLAB2_SOURCE_DIR}/environments/environments.json")
+if (APPLE)
+    target_sources(MeshLab2 PRIVATE ${MESHLAB2_ENVIRONMENT_FILES})
+    set_source_files_properties(${MESHLAB2_ENVIRONMENT_FILES} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/environments")
+else()
+    add_custom_command(TARGET MeshLab2 POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:MeshLab2>/environments"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${MESHLAB2_ENVIRONMENT_FILES}
+            "$<TARGET_FILE_DIR:MeshLab2>/environments"
+        VERBATIM)
+endif()
 
 # Windows version resource. VERSIONINFO wants four numeric fields, so the YYYY.MM
 # scheme is padded; the copyright sign is replaced because the .rc is read in the
@@ -478,17 +525,33 @@ if(MESHLAB2_RELEASE_BUILD)
 else()
     string(TIMESTAMP MESHLAB2_DISPLAY_VERSION "%Y.%m.%d" UTC)
 endif()
+string(TIMESTAMP MESHLAB2_BUILD_DATE "%Y-%m-%d" UTC)
+# These values change at every commit, so they go into one generated source that
+# configure_file rewrites only when they differ. As compile definitions they would change
+# the command line of every file in the executable, and each commit would recompile all
+# of them.
+configure_file("${MESHLAB2_SOURCE_DIR}/src/ui/buildinfo.cpp.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/buildinfo.cpp" @ONLY)
+target_sources(MeshLab2 PRIVATE
+    src/ui/buildinfo.h
+    "${CMAKE_CURRENT_BINARY_DIR}/buildinfo.cpp")
 target_compile_definitions(MeshLab2 PRIVATE
-    MESHLAB2_BUILD_ID="${MESHLAB2_BUILD_ID}"
-    MESHLAB2_DISPLAY_VERSION="${MESHLAB2_DISPLAY_VERSION}")
+    # Only a release checks for updates on its own: every other build is named by the day
+    # it was configured, which is not a version and would make the comparison meaningless.
+    # Help > Check for Updates stays available everywhere, so the feature can be tried.
+    $<$<BOOL:${MESHLAB2_RELEASE_BUILD}>:MESHLAB2_RELEASE_BUILD>)
 
 target_link_libraries(MeshLab2 PRIVATE
     MeshLab2Plugins
     MeshLab2MathHelp
     Qt6::Widgets
     Qt6::GuiPrivate
+    Qt6::Network
 )
 
+if(COMMAND meshlab2_bundle_zippering)
+    meshlab2_bundle_zippering(MeshLab2)
+endif()
 if(COMMAND meshlab2_bundle_quadwild)
     meshlab2_bundle_quadwild(MeshLab2)
 endif()
@@ -799,6 +862,13 @@ target_compile_definitions(MeshLab2FilterSmokeTests PRIVATE
 )
 
 add_test(NAME MeshLab2FilterSmokeTests COMMAND MeshLab2FilterSmokeTests)
+# The whole sweep is one QtTest function (runsOrRefuses, one data row per filter), and
+# QtTest's watchdog aborts a function after 300 s. The sweep grows with every filter and took
+# 272 s on a CI runner at 2026-12-07, 332 s on the next run: a limit it had nearly met, not
+# a hang. Both limits are raised together so the one that fires says what it is.
+set_tests_properties(MeshLab2FilterSmokeTests PROPERTIES
+    ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=1800000"
+    TIMEOUT 2400)
 
 # ParameterFormBuilder deliberately depends on nothing but Document + Qt Widgets,
 # so it can be compiled straight into the test rather than dragging in the app.
@@ -863,6 +933,25 @@ target_link_libraries(MeshLab2ToolStripTests PRIVATE
 
 add_test(NAME MeshLab2ToolStripTests COMMAND MeshLab2ToolStripTests)
 
+# The render settings panel, compiled into its test with the Core it reads (preferences, color
+# maps, environment maps); Preferences reaches the plugin registries, hence MeshLab2Plugins.
+qt_add_executable(MeshLab2RenderOverlayPanelTests
+    tests/test_renderoverlaypanel.cpp
+    src/render/renderoverlaypanel.h src/render/renderoverlaypanel.cpp
+)
+
+target_include_directories(MeshLab2RenderOverlayPanelTests PRIVATE
+    ${MESHLAB2_SOURCE_DIR}/src/render
+)
+
+target_link_libraries(MeshLab2RenderOverlayPanelTests PRIVATE
+    MeshLab2Plugins
+    Qt6::Test
+    Qt6::Widgets
+)
+
+add_test(NAME MeshLab2RenderOverlayPanelTests COMMAND MeshLab2RenderOverlayPanelTests)
+
 # OpenGL links a pipeline's two stages into one program, and refuses it when they declare a
 # shared uniform differently -- which the other backends never check. This reads the GLSL the
 # build baked for the application's shaders, so it runs after the application is built.
@@ -919,6 +1008,27 @@ target_link_libraries(MeshLab2UndoGraphLayoutTests PRIVATE
 )
 
 add_test(NAME MeshLab2UndoGraphLayoutTests COMMAND MeshLab2UndoGraphLayoutTests)
+
+# The update check's version comparison and manifest parsing are pure, so they compile
+# straight into their test. Nothing of MeshLab's is linked: keeping Preferences out of
+# updatecheck.cpp is what lets this be Qt alone rather than the whole plugin aggregate.
+# The request itself is not reachable from ctest -- it needs the network, a TLS backend
+# and a live endpoint.
+qt_add_executable(MeshLab2UpdateCheckTests
+    tests/test_updatecheck.cpp
+    src/ui/updatecheck.h src/ui/updatecheck.cpp
+)
+
+target_include_directories(MeshLab2UpdateCheckTests PRIVATE
+    ${MESHLAB2_SOURCE_DIR}/src/ui
+)
+
+target_link_libraries(MeshLab2UpdateCheckTests PRIVATE
+    Qt6::Network
+    Qt6::Test
+)
+
+add_test(NAME MeshLab2UpdateCheckTests COMMAND MeshLab2UpdateCheckTests)
 
 qt_add_executable(MeshLab2ViewLayoutTests
     tests/test_viewsplitterlayout.cpp
@@ -1078,6 +1188,22 @@ target_link_libraries(MeshLab2RenderSettingsJsonTests PRIVATE
 )
 
 add_test(NAME MeshLab2RenderSettingsJsonTests COMMAND MeshLab2RenderSettingsJsonTests)
+
+qt_add_executable(MeshLab2EnvironmentMapTests
+    tests/test_environmentmap.cpp
+)
+
+target_include_directories(MeshLab2EnvironmentMapTests PRIVATE
+    ${MESHLAB2_SOURCE_DIR}
+    ${MESHLAB2_SOURCE_DIR}/src/render
+)
+
+target_link_libraries(MeshLab2EnvironmentMapTests PRIVATE
+    MeshLab2Core
+    Qt6::Test
+)
+
+add_test(NAME MeshLab2EnvironmentMapTests COMMAND MeshLab2EnvironmentMapTests)
 
 # Keep every test binary out of the developer's MeshLab settings (see the file). Each test
 # above is named after its target.

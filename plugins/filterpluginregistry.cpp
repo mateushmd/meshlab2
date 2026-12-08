@@ -38,6 +38,9 @@
 #if MESHLAB2_PLUGIN_FILTER_CGAL_ENABLED
 #include "plugins/filter_cgal/cgalfilterplugin.h"
 #endif
+#if MESHLAB2_PLUGIN_FILTER_OPENGR_ENABLED
+#include "plugins/filter_opengr/openGRfilterplugin.h"
+#endif
 #if MESHLAB2_PLUGIN_FILTER_GEOGRAM_ENABLED
 #include "plugins/filter_geogram/geogramfilterplugin.h"
 #endif
@@ -70,6 +73,9 @@
 #endif
 #if MESHLAB2_PLUGIN_FILTER_CREATE_ENABLED
 #include "plugins/filter_create/createfilterplugin.h"
+#endif
+#if MESHLAB2_PLUGIN_FILTER_BAS_RELIEF_ENABLED
+#include "plugins/filter_bas_relief/basrelieffilterplugin.h"
 #endif
 #if MESHLAB2_PLUGIN_FILTER_GEODESIC_ENABLED
 #include "plugins/filter_geodesic/geodesicfilterplugin.h"
@@ -116,6 +122,9 @@
 #if MESHLAB2_PLUGIN_FILTER_IMG_PATCH_PARAM_ENABLED
 #include "plugins/filter_img_patch_param/imgpatchparamfilterplugin.h"
 #endif
+#if MESHLAB2_PLUGIN_FILTER_ZIPPERING_ENABLED
+#include "plugins/filter_zippering/zipperingfilterplugin.h"
+#endif
 #if MESHLAB2_PLUGIN_FILTER_PLYMC_ENABLED
 #include "plugins/filter_plymc/plymcfilterplugin.h"
 #endif
@@ -161,6 +170,9 @@ void registerBuiltinMeshFilterPlugins(MeshFilterPluginManager &pluginManager)
 #if MESHLAB2_PLUGIN_FILTER_CGAL_ENABLED
     registerCgalFilterPlugin(pluginManager);
 #endif
+#if MESHLAB2_PLUGIN_FILTER_OPENGR_ENABLED
+    registerOpenGRFilterPlugin(pluginManager);
+#endif
 #if MESHLAB2_PLUGIN_FILTER_GEOGRAM_ENABLED
     registerGeogramFilterPlugin(pluginManager);
 #endif
@@ -193,6 +205,9 @@ void registerBuiltinMeshFilterPlugins(MeshFilterPluginManager &pluginManager)
 #endif
 #if MESHLAB2_PLUGIN_FILTER_CREATE_ENABLED
     registerCreateFilterPlugin(pluginManager);
+#endif
+#if MESHLAB2_PLUGIN_FILTER_BAS_RELIEF_ENABLED
+    registerBasReliefFilterPlugin(pluginManager);
 #endif
 #if MESHLAB2_PLUGIN_FILTER_GEODESIC_ENABLED
     registerGeodesicFilterPlugin(pluginManager);
@@ -238,6 +253,9 @@ void registerBuiltinMeshFilterPlugins(MeshFilterPluginManager &pluginManager)
 #endif
 #if MESHLAB2_PLUGIN_FILTER_IMG_PATCH_PARAM_ENABLED
     registerImgPatchParamFilterPlugin(pluginManager);
+#endif
+#if MESHLAB2_PLUGIN_FILTER_ZIPPERING_ENABLED
+    registerZipperingFilterPlugin(pluginManager);
 #endif
 #if MESHLAB2_PLUGIN_FILTER_PLYMC_ENABLED
     registerPlyMCFilterPlugin(pluginManager);

@@ -12,7 +12,6 @@ public:
     explicit FillRenderServices(RenderWidget &widget) : m_widget(widget) {}
 
     const Document *document() const { return m_widget.m_doc; }
-    bool fillTextureNearestSampling() const { return m_widget.m_renderSettings.fillTextureNearestSampling; }
 
     void uploadMainUbufForMesh(
         QRhiCommandBuffer *cb,
@@ -154,7 +153,7 @@ public:
             frame.cb,
             frame.services.shaderResourcesForFillTextures(
                 albedo, gradientTexture, nullptr, nullptr,
-                frame.services.fillTextureNearestSampling()),
+                item.meshSettings.fillTextureNearestSampling),
             ubufOffset);
         drawBatchGeometry(frame.cb, batch);
     }
@@ -197,11 +196,21 @@ public:
             frame.pixelSize,
             true,
             frame.lightDir,
+            // The panel's number is the value itself for a constant, and multiplies what the
+            // material holds, or the layer's scalar, otherwise; the material's own factors only
+            // apply where the material is read.
             MainUbufMaterialOverrides {
                 pbr.normalScale * batch.normalScale,
-                pbr.occlusionStrength * batch.occlusionStrength,
-                pbr.roughnessFactor * batch.roughnessFactor,
-                batch.roughnessChannel },
+                pbr.occlusionSource == FillPbrTextureSource::Texture
+                    ? pbr.occlusionStrength * batch.occlusionStrength : pbr.occlusionStrength,
+                pbr.roughnessSource == FillPbrTextureSource::Texture
+                    ? pbr.roughnessFactor * batch.roughnessFactor : pbr.roughnessFactor,
+                batch.roughnessChannel,
+                pbr.metallicSource == FillPbrTextureSource::Texture ? pbr.metallicFactor * batch.metallicFactor
+                    : pbr.metallicSource == FillPbrTextureSource::None ? 0.0f
+                    : pbr.metallicFactor,
+                pbr.metallicSource == FillPbrTextureSource::Texture ? batch.metallicChannel : -1,
+                pbr.metallicSource == FillPbrTextureSource::Scalar },
             ubufOffset);
         frame.services.setShaderResourcesWithOffset(
             frame.cb,
@@ -210,7 +219,7 @@ public:
                 resolvedNormal,
                 occlusion ? occlusion : batch.occlusionTexture,
                 roughness ? roughness : batch.roughnessTexture,
-                frame.services.fillTextureNearestSampling()),
+                item.meshSettings.fillTextureNearestSampling),
             ubufOffset);
         drawBatchGeometry(frame.cb, batch);
     }
@@ -279,24 +288,37 @@ void RenderWidget::renderRadianceScalingPrepass(
     QRhiCommandBuffer *cb,
     const std::vector<RenderFramePlan> &plans)
 {
-    QSize targetPixelSize;
-    for (const RenderFramePlan &plan : plans) {
-        const auto asks = [](const auto &item) { return usesRadianceScaling(item.meshSettings); };
-        if (std::any_of(plan.sceneFill.fillItems.begin(), plan.sceneFill.fillItems.end(), asks)
-            || std::any_of(plan.pointItems.begin(), plan.pointItems.end(), asks)) {
-            targetPixelSize = plan.targetPixelSize;
-        }
-    }
-    if (targetPixelSize.isEmpty())
+    if (plans.empty())
+        return;
+    const auto asks = [](const auto &item) { return usesRadianceScaling(item.meshSettings); };
+    const bool gradients = std::any_of(plans.begin(), plans.end(), [&](const RenderFramePlan &plan) {
+        return std::any_of(plan.sceneFill.fillItems.begin(), plan.sceneFill.fillItems.end(), asks)
+            || std::any_of(plan.pointItems.begin(), plan.pointItems.end(), asks);
+    });
+    if (!gradients && !m_snapshotDepthReadback)
         return;
 
-    // The gradient buffer spans the whole render target rather than one tile: the shaders read it
-    // back by absolute framebuffer position, so each tile writes into its own corner of one
-    // shared buffer.
-    ensureRsGradResources(targetPixelSize);
+    // Each tile writes into its own corner of the shared geometry buffer.
+    ensureRsGradResources(plans.front().targetPixelSize);
     if (!m_rsGradRt || !m_rsGradPipeline || !m_rsGradPointsPipeline || !m_rsGradSrb)
         return;
 
+    renderGeometryPrepass(cb, plans, m_snapshotNormals);
+    if (m_snapshotDepthReadback) {
+        auto *updates = m_rhi->nextResourceUpdateBatch();
+        updates->readBackTexture(QRhiReadbackDescription(m_rsGradTexture.get()),
+                                 m_snapshotDepthReadback);
+        cb->resourceUpdate(updates);
+    }
+    // Color shading expects the gradient encoding. The copy above is ordered
+    // before this pass overwrites the texture.
+    if (m_snapshotNormals && gradients)
+        renderGeometryPrepass(cb, plans, false);
+}
+
+void RenderWidget::renderGeometryPrepass(
+    QRhiCommandBuffer *cb, const std::vector<RenderFramePlan> &plans, bool writeNormals)
+{
     cb->beginPass(m_rsGradRt.get(), QColor(0, 0, 0, 0), { 1.0f, 0 }, nullptr);
     for (const RenderFramePlan &plan : plans) {
         setPassViewport(cb, m_rsGradPipeline.get(), plan.rhiViewport());
@@ -322,14 +344,14 @@ void RenderWidget::renderRadianceScalingPrepass(
                     plan.sceneFill.lightDir,
                     MainUbufMaterialOverrides {
                         1.0f, shading == FillShading::Flat ? 1.0f : 0.0f, 1.0f },
-                    ubufOffset);
+                    ubufOffset, writeNormals ? 1.0f : 0.0f);
                 setShaderResourcesWithOffset(cb, m_rsGradSrb.get(), ubufOffset);
                 drawBatchGeometry(cb, batch);
             }
         }
         for (const SceneBufferDrawItem &item : plan.pointItems) {
             drawSceneBufferItem(
-                cb, plan, item, m_rsGradPointsPipeline.get(), item.meshSettings, m_rsGradSrb.get(), true);
+                cb, plan, item, m_rsGradPointsPipeline.get(), item.meshSettings, m_rsGradSrb.get(), true, writeNormals);
         }
     }
     cb->endPass();
@@ -337,7 +359,8 @@ void RenderWidget::renderRadianceScalingPrepass(
 
 void RenderWidget::renderSceneFillPass(
     QRhiCommandBuffer *cb,
-    const RenderFramePlan &plan)
+    const RenderFramePlan &plan,
+    bool transparent)
 {
     const SceneFillFramePlan &fillPlan = plan.sceneFill;
     const FillRenderServices services(*this);
@@ -354,16 +377,39 @@ void RenderWidget::renderSceneFillPass(
 
     cb->setViewport(plan.rhiViewport());
     for (const SceneFillDrawItem &item : fillPlan.fillItems) {
-        cb->setGraphicsPipeline(item.pipeline);
+        if (fillIsTransparent(item.meshSettings) != transparent)
+            continue;
         const SceneFillDrawContext fillCtx {
             frameCtx,
             item
         };
-        for (int bi = 0; bi < item.fillView.batchCount; ++bi) {
-            const auto &batch = item.fillView.batches[bi];
-            if (!hasDrawableBatchGeometry(batch))
-                continue;
-            item.materialRenderer->drawBatch(fillCtx, batch);
+        const QColor opacity = QColor::fromRgbF(
+            0.0f, 0.0f, 0.0f, std::clamp(item.meshSettings.fillOpacity, 0.0f, 1.0f));
+        const auto drawWith = [&](QRhiGraphicsPipeline *pipeline) {
+            if (!pipeline)
+                return;
+            cb->setGraphicsPipeline(pipeline);
+            if (transparent)
+                cb->setBlendConstants(opacity);
+            for (int bi = 0; bi < item.fillView.batchCount; ++bi) {
+                const auto &batch = item.fillView.batches[bi];
+                if (!hasDrawableBatchGeometry(batch))
+                    continue;
+                item.materialRenderer->drawBatch(fillCtx, batch);
+            }
+        };
+        // Blending over depends on the order of the layers, and the far side of a surface is
+        // shaded differently from the near one: drawn in whatever order its triangles come, it
+        // showed through in patches. The faces turned away are drawn first, then the others, so
+        // a closed convex surface is exact and any other much closer to it, still unsorted.
+        if (transparent && item.meshSettings.fillTransparency == FillTransparency::Blend
+            && !item.meshSettings.fillBackfaceCulling) {
+            PerMeshRenderSettings nearSide = item.meshSettings;
+            nearSide.fillBackfaceCulling = true;
+            drawWith(fillPipelineForSettings(item.meshSettings, true));
+            drawWith(fillPipelineForSettings(nearSide));
+        } else {
+            drawWith(item.pipeline);
         }
     }
 }

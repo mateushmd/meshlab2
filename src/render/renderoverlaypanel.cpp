@@ -1,17 +1,24 @@
 #include "renderoverlaypanel.h"
 #include "preferences.h"
 #include "colormap.h"
+#include "environmentmap.h"
+#include "assetfolders.h"
+#include "filedialogdirectory.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
@@ -20,6 +27,7 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -125,6 +133,22 @@ constexpr int kColorButtonSize = 16;
 constexpr Qt::Alignment kSettingsLabelAlignment = Qt::AlignRight | Qt::AlignVCenter;
 constexpr int kPbrSourceRole = Qt::UserRole + 100;
 constexpr int kPbrTextureIndexRole = Qt::UserRole + 101;
+
+// Several fields on one row of a form: an input's source, then what goes with it. The first
+// takes the room left over.
+QWidget *makeFieldRow(std::initializer_list<QWidget *> fields, QWidget *parentWidget)
+{
+    auto *container = new QWidget(parentWidget);
+    auto *layout = new QHBoxLayout(container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(4);
+    bool first = true;
+    for (QWidget *field : fields) {
+        layout->addWidget(field, first ? 1 : 0);
+        first = false;
+    }
+    return container;
+}
 
 QWidget *makeCenteredFieldContainer(QWidget *fieldWidget, QWidget *parentWidget)
 {
@@ -545,12 +569,119 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     currentMeshForm->addRow(tr("Dilate"), m_currentMeshDilateRadiusSpin);
     currentMeshForm->addRow(tr("Erode"), m_currentMeshErodeRadiusSpin);
     currentMeshForm->addRow(tr("Debug view"), m_currentMeshDebugViewCombo);
+    m_sceneBackgroundCombo = new QComboBox(viewer3dPage);
+    m_sceneBackgroundCombo->addItem(tr("Gradient"), static_cast<int>(SceneBackground::Gradient));
+    m_sceneBackgroundCombo->addItem(tr("Environment"), static_cast<int>(SceneBackground::Environment));
+    m_sceneBackgroundCombo->addItem(
+        tr("Environment, blurred"), static_cast<int>(SceneBackground::EnvironmentBlurred));
+    m_sceneBackgroundCombo->setToolTip(
+        tr("What is drawn behind the scene: a two-color gradient, or an environment map "
+           "as seen from the camera, sharp or blurred."));
+    currentMeshForm->addRow(tr("Background"), m_sceneBackgroundCombo);
     currentMeshForm->addRow(
         tr("Bg top"),
         makeCenteredFieldContainer(m_sceneBackgroundTopColorButton, viewer3dPage));
     currentMeshForm->addRow(
         tr("Bg bottom"),
         makeCenteredFieldContainer(m_sceneBackgroundBottomColorButton, viewer3dPage));
+    m_environmentCombo = new QComboBox(viewer3dPage);
+    m_environmentCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_environmentCombo->setMinimumContentsLength(8);
+    auto *addEnvironmentButton = new QToolButton(viewer3dPage);
+    addEnvironmentButton->setText(tr("Add..."));
+    addEnvironmentButton->setToolTip(
+        tr("Add an environment map: a Radiance .hdr file, equirectangular or an angular light "
+           "probe. It is copied into your environments folder."));
+    auto *showEnvironmentFolderButton = new QToolButton(viewer3dPage);
+    showEnvironmentFolderButton->setText(tr("Folder"));
+    showEnvironmentFolderButton->setToolTip(
+        tr("Show the folder of your environment maps. Maps put there by hand are listed the "
+           "next time MeshLab starts."));
+    m_environmentRow = new QWidget(viewer3dPage);
+    auto *environmentRowLayout = new QHBoxLayout(m_environmentRow);
+    environmentRowLayout->setContentsMargins(0, 0, 0, 0);
+    environmentRowLayout->setSpacing(2);
+    environmentRowLayout->addWidget(m_environmentCombo, 1);
+    environmentRowLayout->addWidget(addEnvironmentButton);
+    environmentRowLayout->addWidget(showEnvironmentFolderButton);
+    currentMeshForm->addRow(tr("Environment"), m_environmentRow);
+    // The orientation is a full 3D turn, set by dragging in the view; the panel only resets it.
+    m_environmentResetButton = new QToolButton(viewer3dPage);
+    m_environmentResetButton->setText(tr("Reset"));
+    m_environmentResetButton->setToolTip(
+        tr("Turn the environment back to its upright orientation. Ctrl+Shift drag in the view "
+           "turns it, as it turns the light, when the current layer is drawn with the PBR "
+           "material (with Alt otherwise). It is fixed to the scene, so it also turns with the "
+           "trackball."));
+    connect(m_environmentResetButton, &QToolButton::clicked, this, [this] {
+        if (m_globalSettings.environmentOrientation.isIdentity())
+            return;
+        m_globalSettings.environmentOrientation = QQuaternion();
+        emit globalSettingsChanged(m_globalSettings);
+    });
+    currentMeshForm->addRow(tr("Orientation"), m_environmentResetButton);
+    m_environmentExposureSpin = new QDoubleSpinBox(viewer3dPage);
+    m_environmentExposureSpin->setRange(-10.0, 10.0);
+    m_environmentExposureSpin->setSingleStep(0.25);
+    m_environmentExposureSpin->setDecimals(2);
+    m_environmentExposureSpin->setSuffix(tr(" EV"));
+    m_environmentExposureSpin->setValue(m_globalSettings.environmentExposure);
+    m_environmentExposureSpin->setToolTip(
+        tr("Brightens or darkens the environment background and the PBR material, in stops: "
+           "+1 doubles them."));
+    currentMeshForm->addRow(tr("Exposure"), m_environmentExposureSpin);
+    m_environmentIntensitySpin = new QDoubleSpinBox(viewer3dPage);
+    m_environmentIntensitySpin->setRange(0.0, 10.0);
+    m_environmentIntensitySpin->setSingleStep(0.1);
+    m_environmentIntensitySpin->setDecimals(2);
+    m_environmentIntensitySpin->setValue(m_globalSettings.environmentIntensity);
+    m_environmentIntensitySpin->setToolTip(
+        tr("How strongly the environment lights the PBR material; 1 as it was captured."));
+    currentMeshForm->addRow(tr("Env. light"), m_environmentIntensitySpin);
+    m_headlightIntensitySpin = new QDoubleSpinBox(viewer3dPage);
+    m_headlightIntensitySpin->setRange(0.0, 10.0);
+    m_headlightIntensitySpin->setSingleStep(0.1);
+    m_headlightIntensitySpin->setDecimals(2);
+    m_headlightIntensitySpin->setValue(m_globalSettings.headlightIntensity);
+    m_headlightIntensitySpin->setToolTip(
+        tr("A directional light added to the environment on the PBR material, from the light "
+           "direction (Ctrl+Shift+Alt drag). 1 lights a white surface facing it as much as a "
+           "uniform environment does."));
+    currentMeshForm->addRow(tr("Headlight"), m_headlightIntensitySpin);
+    m_viewer3dForm = currentMeshForm;
+    refillEnvironmentCombo();
+    connect(addEnvironmentButton, &QToolButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Add Environment Map"), FileDialogDirectory::startingDirectory(QStringLiteral("environment")),
+            tr("Radiance HDR images (*.hdr)"));
+        if (path.isEmpty())
+            return;
+        FileDialogDirectory::remember(QStringLiteral("environment"), path);
+        QString error;
+        const QString id = EnvironmentRegistry::instance().addFile(path, &error);
+        if (id.isEmpty()) {
+            QMessageBox::warning(this, tr("Add Environment Map"), error);
+            return;
+        }
+        m_globalSettings.environmentId = id;
+        if (m_globalSettings.sceneBackground == SceneBackground::Gradient)
+            m_globalSettings.sceneBackground = SceneBackground::Environment;
+        setGlobalSettings(m_globalSettings);
+        emit globalSettingsChanged(m_globalSettings);
+    });
+    connect(showEnvironmentFolderButton, &QToolButton::clicked, this, [] {
+        const QString dir = AssetFolders::userDir(QStringLiteral("environments"));
+        QDir().mkpath(dir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    connect(m_environmentCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        const QString id = m_environmentCombo->itemData(idx).toString();
+        if (id.isEmpty() || id == m_globalSettings.environmentId)
+            return;
+        m_globalSettings.environmentId = id;
+        emit globalSettingsChanged(m_globalSettings);
+    });
+    syncSceneBackgroundRows();
 
     applyUniformFormRowHeights(currentMeshForm);
     // The outline's tuning rows are for developing it, so they appear only when asked for
@@ -856,6 +987,13 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     fillForm->setHorizontalSpacing(6);
     fillForm->setVerticalSpacing(1);
     fillForm->setLabelAlignment(kSettingsLabelAlignment);
+    // Options of the fill pass rather than of a material: below both material pages, the same
+    // rows whichever is shown, so that what they change in one they visibly change in the other.
+    m_fillDisplayForm = new QFormLayout();
+    m_fillDisplayForm->setContentsMargins(0, 4, 0, 0);
+    m_fillDisplayForm->setHorizontalSpacing(6);
+    m_fillDisplayForm->setVerticalSpacing(1);
+    m_fillDisplayForm->setLabelAlignment(kSettingsLabelAlignment);
     m_fillMaterialCombo = new QComboBox(fillPage);
     m_fillMaterialCombo->addItem(tr("Plain"), static_cast<int>(FillMaterial::Plain));
     m_fillMaterialCombo->addItem(tr("PBR"), static_cast<int>(FillMaterial::Pbr));
@@ -868,7 +1006,6 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
         tr("How the back of a surface is lit. Single: only by the light, so what faces away from "
            "it is dark. Double: by the light and one opposite to it. Fancy: the same in two tones, "
            "bluish and pinkish, so the side a surface shows can be read from its colour."));
-    fillForm->addRow(tr("Back lighting"), m_fillBackLightingCombo);
     m_fillColorButton = makeColorButton(fillPage);
     m_fillColorSourceCombo = new QComboBox(fillPage);
     m_fillColorSourceCombo->addItem(tr("Constant"), static_cast<int>(FillColorSource::Constant));
@@ -889,6 +1026,33 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillBackfaceCullingCheck->setChecked(m_meshSettings.fillBackfaceCulling);
     m_fillLightingCheck = new QCheckBox(fillPage);
     m_fillLightingCheck->setChecked(m_meshSettings.fillLighting);
+    m_fillTextureNearestCheck = new QCheckBox(fillPage);
+    m_fillTextureNearestCheck->setChecked(m_meshSettings.fillTextureNearestSampling);
+    m_fillOpacitySpin = new QDoubleSpinBox(fillPage);
+    m_fillOpacitySpin->setRange(0.0, 1.0);
+    m_fillOpacitySpin->setSingleStep(0.05);
+    m_fillOpacitySpin->setDecimals(2);
+    m_fillOpacitySpin->setValue(m_meshSettings.fillOpacity);
+    m_fillOpacitySpin->setToolTip(
+        tr("Below 1 the surface shows what is behind it: other layers, and its own hidden parts."));
+    m_fillTransparencyCombo = new QComboBox(fillPage);
+    m_fillTransparencyCombo->addItem(tr("Blend"), static_cast<int>(FillTransparency::Blend));
+    m_fillTransparencyCombo->addItem(tr("Additive"), static_cast<int>(FillTransparency::Additive));
+    m_fillTransparencyCombo->setToolTip(
+        tr("How a surface below full opacity combines with what is behind it. Blend: laid over "
+           "it, as tinted glass. Additive: added to it, brightening where layers pile up, as an "
+           "x-ray."));
+    m_fillDisplayForm->addRow(
+        tr("Lighting"), makeCenteredFieldContainer(m_fillLightingCheck, fillPage));
+    m_fillDisplayForm->addRow(tr("Back lighting"), m_fillBackLightingCombo);
+    m_fillDisplayForm->addRow(
+        tr("Opacity"), makeFieldRow({ m_fillOpacitySpin, m_fillTransparencyCombo }, fillPage));
+    m_fillDisplayForm->addRow(
+        tr("Backface culling"),
+        makeCenteredFieldContainer(m_fillBackfaceCullingCheck, fillPage));
+    m_fillDisplayForm->addRow(
+        tr("Nearest texture sampling"),
+        makeCenteredFieldContainer(m_fillTextureNearestCheck, fillPage));
     m_fillNormalScaleSpin = new QDoubleSpinBox(fillPage);
     m_fillNormalScaleSpin->setRange(-2.0, 2.0);
     m_fillNormalScaleSpin->setSingleStep(0.05);
@@ -904,6 +1068,22 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillRoughnessFactorSpin->setSingleStep(0.05);
     m_fillRoughnessFactorSpin->setDecimals(2);
     m_fillRoughnessFactorSpin->setValue(m_meshSettings.fillPbr.roughnessFactor);
+    m_fillPbrMetallicCombo = new QComboBox(fillPage);
+    m_fillPbrMetallicCombo->addItem(tr("Value"), static_cast<int>(FillPbrTextureSource::Constant));
+    m_fillPbrMetallicCombo->addItem(tr("Scalar"), static_cast<int>(FillPbrTextureSource::Scalar));
+    m_fillPbrMetallicCombo->addItem(tr("Material"), static_cast<int>(FillPbrTextureSource::Texture));
+    m_fillPbrMetallicCombo->setCurrentIndex(m_fillPbrMetallicCombo->findData(
+        static_cast<int>(m_meshSettings.fillPbr.metallicSource)));
+    m_fillPbrMetallicCombo->setToolTip(
+        tr("Metallic: the value beside; the layer's scalar (clamped to 0-1) times it; or the "
+           "file's material (its factor, or the blue of a glTF metallic-roughness image) times it."));
+    m_fillMetallicFactorSpin = new QDoubleSpinBox(fillPage);
+    m_fillMetallicFactorSpin->setRange(0.0, 1.0);
+    m_fillMetallicFactorSpin->setSingleStep(0.05);
+    m_fillMetallicFactorSpin->setDecimals(2);
+    m_fillMetallicFactorSpin->setValue(m_meshSettings.fillPbr.metallicFactor);
+    m_fillMetallicFactorSpin->setToolTip(
+        tr("0 a dielectric (plastic, stone), 1 a metal, whose reflections take the albedo's color."));
 
     m_fillMaterialStack = new CurrentPageStackedWidget(fillPage);
     auto *fillPlainPage = new QWidget(m_fillMaterialStack);
@@ -918,21 +1098,10 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillPlainForm->addRow(tr("Color source"), m_fillColorSourceCombo);
     m_fillPlainTextureCombo = new QComboBox(fillPage);
     m_fillPlainForm->addRow(tr("Texture"), m_fillPlainTextureCombo);
-    m_fillTextureNearestCheck = new QCheckBox(fillPage);
-    m_fillTextureNearestCheck->setChecked(m_globalSettings.fillTextureNearestSampling);
-    m_fillPlainForm->addRow(
-        tr("Nearest sampling"),
-        makeCenteredFieldContainer(m_fillTextureNearestCheck, fillPage));
     m_fillPlainForm->addRow(
         tr("Fill color"),
         makeCenteredFieldContainer(m_fillColorButton, fillPage));
     m_fillPlainForm->addRow(tr("Shading"), m_fillShadingCombo);
-    m_fillPlainForm->addRow(
-        tr("Backface culling"),
-        makeCenteredFieldContainer(m_fillBackfaceCullingCheck, fillPage));
-    m_fillPlainForm->addRow(
-        tr("Lighting"),
-        makeCenteredFieldContainer(m_fillLightingCheck, fillPage));
     m_fillRs = buildRadianceScalingRows(m_fillPlainForm, fillPage);
     applyUniformFormRowHeights(m_fillPlainForm);
     fillPlainLayout->addLayout(m_fillPlainForm);
@@ -959,26 +1128,57 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillPbrRoughnessCombo = new QComboBox(fillPage);
     rebuildFillPbrSourceCombos();
     m_fillPbrColorButton = makeColorButton(fillPage);
-    fillPbrForm->addRow(tr("Shading"), m_fillPbrShadingCombo);
-    fillPbrForm->addRow(tr("Albedo"), m_fillPbrAlbedoCombo);
-    fillPbrForm->addRow(tr("Normal"), m_fillPbrNormalCombo);
-    fillPbrForm->addRow(tr("Normal space"), m_fillNormalSpaceCombo);
-    fillPbrForm->addRow(tr("AO Map"), m_fillPbrOcclusionCombo);
-    fillPbrForm->addRow(tr("Roughness Map"), m_fillPbrRoughnessCombo);
+    // One row per input: where it comes from, then its number, which is the value itself for a
+    // value or a color, and multiplies the texture, the material or the scalar otherwise.
+    // Named for the widget test (tests/test_renderoverlaypanel.cpp) and for accessibility
+    fillPage->setObjectName(QStringLiteral("fillPage"));
+    m_fillPbrAlbedoCombo->setObjectName(QStringLiteral("pbrBaseColor"));
+    m_fillPbrMetallicCombo->setObjectName(QStringLiteral("pbrMetallic"));
+    m_fillPbrRoughnessCombo->setObjectName(QStringLiteral("pbrRoughness"));
+    m_fillPbrOcclusionCombo->setObjectName(QStringLiteral("pbrOcclusion"));
+    m_fillPbrNormalCombo->setObjectName(QStringLiteral("pbrNormal"));
+    m_fillBackLightingCombo->setObjectName(QStringLiteral("fillBackLighting"));
+    m_fillPbrAlbedoCombo->setToolTip(
+        tr("Base color: the color beside, the layer's per-vertex or per-face colors, or a texture."));
+    m_fillPbrRoughnessCombo->setToolTip(
+        tr("Roughness: the value beside, the layer's scalar (clamped to 0-1), or a texture; "
+           "the value multiplies the scalar or the texture."));
+    m_fillRoughnessFactorSpin->setToolTip(m_fillPbrRoughnessCombo->toolTip());
+    m_fillPbrOcclusionCombo->setToolTip(
+        tr("Ambient occlusion: none, the layer's scalar (clamped to 0-1), or a texture; the "
+           "number beside is its strength."));
+    m_fillOcclusionStrengthSpin->setToolTip(m_fillPbrOcclusionCombo->toolTip());
+    m_fillPbrNormalCombo->setToolTip(
+        tr("A normal map, its space (tangent or object) and its strength."));
+    m_fillNormalScaleSpin->setToolTip(m_fillPbrNormalCombo->toolTip());
+    m_fillNormalSpaceCombo->setToolTip(m_fillPbrNormalCombo->toolTip());
     fillPbrForm->addRow(
-        tr("Albedo color"),
-        makeCenteredFieldContainer(m_fillPbrColorButton, fillPage));
-    fillPbrForm->addRow(tr("Normal scale"), m_fillNormalScaleSpin);
-    fillPbrForm->addRow(tr("AO strength"), m_fillOcclusionStrengthSpin);
-    fillPbrForm->addRow(tr("Rough fac"), m_fillRoughnessFactorSpin);
+        tr("Base color"),
+        makeFieldRow({ m_fillPbrAlbedoCombo, m_fillPbrColorButton }, fillPage));
+    fillPbrForm->addRow(
+        tr("Metallic"), makeFieldRow({ m_fillPbrMetallicCombo, m_fillMetallicFactorSpin }, fillPage));
+    fillPbrForm->addRow(
+        tr("Roughness"), makeFieldRow({ m_fillPbrRoughnessCombo, m_fillRoughnessFactorSpin }, fillPage));
+    fillPbrForm->addRow(
+        tr("Occlusion"), makeFieldRow({ m_fillPbrOcclusionCombo, m_fillOcclusionStrengthSpin }, fillPage));
+    fillPbrForm->addRow(
+        tr("Normal map"),
+        makeFieldRow({ m_fillPbrNormalCombo, m_fillNormalSpaceCombo, m_fillNormalScaleSpin }, fillPage));
+    fillPbrForm->addRow(tr("Shading"), m_fillPbrShadingCombo);
     applyUniformFormRowHeights(fillPbrForm);
     fillPbrLayout->addLayout(fillPbrForm);
     m_fillMaterialStack->addWidget(fillPbrPage);
 
 
     applyUniformFormRowHeights(fillForm);
+    applyUniformFormRowHeights(m_fillDisplayForm);
     fillLayout->addLayout(fillForm);
     fillLayout->addWidget(m_fillMaterialStack);
+    auto *fillSeparator = new QFrame(fillPage);
+    fillSeparator->setFrameShape(QFrame::HLine);
+    fillSeparator->setFrameShadow(QFrame::Sunken);
+    fillLayout->addWidget(fillSeparator);
+    fillLayout->addLayout(m_fillDisplayForm);
     m_settingsStack->addWidget(fillPage);
 
     auto *selectionPage = new QWidget(m_settingsStack);
@@ -1484,7 +1684,6 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     connect(m_clipPlaneApplyButton, &QPushButton::clicked, this, [this]() {
         emit clipPlaneApplyToCurrentLayerRequested();
     });
-    bindGlobalCheckBox(m_fillTextureNearestCheck, &GlobalRenderSettings::fillTextureNearestSampling);
     bindGlobalColorButton(
         m_currentMeshOutlineColorButton,
         &GlobalRenderSettings::currentMeshOutlineColor,
@@ -1497,6 +1696,17 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
         m_sceneBackgroundBottomColorButton,
         &GlobalRenderSettings::sceneBackgroundBottomColor,
         tr("Scene Background Bottom Color"));
+    bindGlobalEnumCombo(m_sceneBackgroundCombo, &GlobalRenderSettings::sceneBackground);
+    // After the binding, so that the rows follow the value it has just stored
+    connect(m_sceneBackgroundCombo, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this] { syncSceneBackgroundRows(); });
+    bindGlobalFloatSpin(m_environmentExposureSpin, &GlobalRenderSettings::environmentExposure);
+    bindGlobalFloatSpin(m_environmentIntensitySpin, &GlobalRenderSettings::environmentIntensity);
+    bindGlobalFloatSpin(m_headlightIntensitySpin, &GlobalRenderSettings::headlightIntensity);
+    m_globalSyncers.push_back([this] {
+        refillEnvironmentCombo();
+        syncSceneBackgroundRows();
+    });
     bindGlobalFloatSpin(m_currentMeshOutlineWidthSpin, &GlobalRenderSettings::currentMeshOutlineWidth);
     bindGlobalFloatSpin(m_currentMeshDilateRadiusSpin, &GlobalRenderSettings::currentMeshDilateRadius);
     bindGlobalFloatSpin(m_currentMeshErodeRadiusSpin, &GlobalRenderSettings::currentMeshErodeRadius);
@@ -1671,6 +1881,9 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     bindMeshCheckBox(m_fillBackfaceCullingCheck, &PerMeshRenderSettings::fillBackfaceCulling);
     bindMeshEnumCombo(m_fillBackLightingCombo, &PerMeshRenderSettings::fillBackLighting);
     bindMeshCheckBox(m_fillLightingCheck, &PerMeshRenderSettings::fillLighting);
+    bindMeshCheckBox(m_fillTextureNearestCheck, &PerMeshRenderSettings::fillTextureNearestSampling);
+    bindMeshFloatSpin(m_fillOpacitySpin, &PerMeshRenderSettings::fillOpacity);
+    bindMeshEnumCombo(m_fillTransparencyCombo, &PerMeshRenderSettings::fillTransparency);
     connect(m_fillPlainTextureCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (!m_fillPlainTextureCombo) return;
         const int texIndex = m_fillPlainTextureCombo->itemData(idx).toInt();
@@ -1733,6 +1946,19 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
         const float fv = static_cast<float>(v);
         if (m_meshSettings.fillPbr.roughnessFactor == fv) return;
         m_meshSettings.fillPbr.roughnessFactor = fv;
+        emit meshSettingsChanged(m_meshSettings);
+    });
+    connect(m_fillMetallicFactorSpin, &QDoubleSpinBox::valueChanged, this, [this](double v) {
+        const float fv = static_cast<float>(v);
+        if (m_meshSettings.fillPbr.metallicFactor == fv) return;
+        m_meshSettings.fillPbr.metallicFactor = fv;
+        emit meshSettingsChanged(m_meshSettings);
+    });
+    connect(m_fillPbrMetallicCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        const auto source = static_cast<FillPbrTextureSource>(m_fillPbrMetallicCombo->itemData(idx).toInt());
+        if (m_meshSettings.fillPbr.metallicSource == source) return;
+        m_meshSettings.fillPbr.metallicSource = source;
+        syncFillPbrUiState();
         emit meshSettingsChanged(m_meshSettings);
     });
     connect(
@@ -2260,6 +2486,10 @@ void RenderOverlayPanel::setMeshSettings(const PerMeshRenderSettings &settings)
         QSignalBlocker blocker(m_fillOcclusionStrengthSpin);
         m_fillOcclusionStrengthSpin->setValue(m_meshSettings.fillPbr.occlusionStrength);
     }
+    if (m_fillMetallicFactorSpin) {
+        QSignalBlocker blocker(m_fillMetallicFactorSpin);
+        m_fillMetallicFactorSpin->setValue(m_meshSettings.fillPbr.metallicFactor);
+    }
     if (m_fillRoughnessFactorSpin) {
         QSignalBlocker blocker(m_fillRoughnessFactorSpin);
         m_fillRoughnessFactorSpin->setValue(m_meshSettings.fillPbr.roughnessFactor);
@@ -2292,22 +2522,7 @@ void RenderOverlayPanel::setMeshSettings(const PerMeshRenderSettings &settings)
             }
         }
     }
-    syncFillPbrSourceCombo(
-        m_fillPbrAlbedoCombo,
-        m_meshSettings.fillPbr.albedoSource,
-        m_meshSettings.fillPbr.albedoIndex);
-    syncFillPbrSourceCombo(
-        m_fillPbrNormalCombo,
-        m_meshSettings.fillPbr.normalSource,
-        m_meshSettings.fillPbr.normalIndex);
-    syncFillPbrSourceCombo(
-        m_fillPbrOcclusionCombo,
-        m_meshSettings.fillPbr.occlusionSource,
-        m_meshSettings.fillPbr.occlusionIndex);
-    syncFillPbrSourceCombo(
-        m_fillPbrRoughnessCombo,
-        m_meshSettings.fillPbr.roughnessSource,
-        m_meshSettings.fillPbr.roughnessIndex);
+    rebuildFillPbrSourceCombos();
     if (m_fillColorSourceCombo) {
         QSignalBlocker blocker(m_fillColorSourceCombo);
         const int value = static_cast<int>(m_meshSettings.fillPlain.colorSource);
@@ -2498,26 +2713,30 @@ void RenderOverlayPanel::setFillPbrTextureNames(const QStringList &textureNames)
 
 void RenderOverlayPanel::rebuildFillPbrSourceCombos()
 {
+    using S = FillPbrTextureSource;
+    const PbrFillParams &pbr = m_meshSettings.fillPbr;
     rebuildFillPbrSourceCombo(
         m_fillPbrAlbedoCombo,
-        m_meshSettings.fillPbr.albedoSource,
-        m_meshSettings.fillPbr.albedoIndex);
+        { { tr("Color"), S::Constant }, { tr("Per-Vertex"), S::PerVertex }, { tr("Per-Face"), S::PerFace } },
+        pbr.albedoSource, pbr.albedoIndex);
     rebuildFillPbrSourceCombo(
-        m_fillPbrNormalCombo,
-        m_meshSettings.fillPbr.normalSource,
-        m_meshSettings.fillPbr.normalIndex);
+        m_fillPbrRoughnessCombo, { { tr("Value"), S::Constant }, { tr("Scalar"), S::Scalar } },
+        pbr.roughnessSource, pbr.roughnessIndex);
     rebuildFillPbrSourceCombo(
-        m_fillPbrOcclusionCombo,
-        m_meshSettings.fillPbr.occlusionSource,
-        m_meshSettings.fillPbr.occlusionIndex);
+        m_fillPbrOcclusionCombo, { { tr("None"), S::None }, { tr("Scalar"), S::Scalar } },
+        pbr.occlusionSource, pbr.occlusionIndex);
     rebuildFillPbrSourceCombo(
-        m_fillPbrRoughnessCombo,
-        m_meshSettings.fillPbr.roughnessSource,
-        m_meshSettings.fillPbr.roughnessIndex);
+        m_fillPbrNormalCombo, { { tr("None"), S::None } }, pbr.normalSource, pbr.normalIndex);
+    if (m_fillPbrMetallicCombo) {
+        QSignalBlocker blocker(m_fillPbrMetallicCombo);
+        m_fillPbrMetallicCombo->setCurrentIndex(
+            m_fillPbrMetallicCombo->findData(static_cast<int>(pbr.metallicSource)));
+    }
 }
 
 void RenderOverlayPanel::rebuildFillPbrSourceCombo(
     QComboBox *combo,
+    const QList<QPair<QString, FillPbrTextureSource>> &fixedItems,
     FillPbrTextureSource currentSource,
     int currentTextureIndex)
 {
@@ -2536,9 +2755,21 @@ void RenderOverlayPanel::rebuildFillPbrSourceCombo(
             combo->setItemData(idx, QVariant(0), Qt::UserRole - 1);
     };
 
-    addItem(tr("None"), FillPbrTextureSource::None, -1);
-    addItem(tr("Constant"), FillPbrTextureSource::Constant, -1);
-    addItem(tr("Automatic (per-face assignment)"), FillPbrTextureSource::Texture, -1);
+    bool currentListed = currentSource == FillPbrTextureSource::Texture;
+    for (const auto &[label, source] : fixedItems) {
+        addItem(label, source, -1);
+        currentListed = currentListed || source == currentSource;
+    }
+    // A source this input no longer offers, from a stored render state (a constant normal, a
+    // white base color): listed while it is the one in use, so the combo says what is drawn.
+    if (!currentListed) {
+        const QString label = currentSource == FillPbrTextureSource::None ? tr("None")
+            : currentSource == FillPbrTextureSource::Constant             ? tr("Constant")
+            : currentSource == FillPbrTextureSource::Scalar               ? tr("Scalar")
+                                                                          : tr("Other");
+        addItem(label, currentSource, -1);
+    }
+    addItem(tr("Texture (auto)"), FillPbrTextureSource::Texture, -1);
     for (int i = 0; i < m_fillTextureNames.size(); ++i)
         addItem(m_fillTextureNames.at(i), FillPbrTextureSource::Texture, i);
 
@@ -2656,6 +2887,15 @@ void RenderOverlayPanel::syncFillPbrUiState()
         m_fillPbrOcclusionCombo->setEnabled(usePbr);
     if (m_fillPbrRoughnessCombo)
         m_fillPbrRoughnessCombo->setEnabled(usePbr);
+    if (m_fillPbrMetallicCombo)
+        m_fillPbrMetallicCombo->setEnabled(usePbr);
+    if (m_fillMetallicFactorSpin)
+        m_fillMetallicFactorSpin->setEnabled(
+            usePbr && m_meshSettings.fillPbr.metallicSource != FillPbrTextureSource::None);
+    // PBR lights the side of a surface the viewer sees; the back-lighting modes are the plain
+    // material's
+    if (m_fillDisplayForm)
+        m_fillDisplayForm->setRowVisible(m_fillBackLightingCombo, usePlain);
     if (m_fillPbrColorButton)
         m_fillPbrColorButton->setEnabled(usePbr && constantAlbedo);
 
@@ -2768,4 +3008,36 @@ void RenderOverlayPanel::syncRenderPassUiState()
                     .arg(passName(pass)));
         }
     }
+}
+
+void RenderOverlayPanel::refillEnvironmentCombo()
+{
+    if (!m_environmentCombo)
+        return;
+    QSignalBlocker blocker(m_environmentCombo);
+    m_environmentCombo->clear();
+    EnvironmentRegistry &registry = EnvironmentRegistry::instance();
+    for (const QString &id : registry.ids()) {
+        const EnvironmentMapInfo *map = registry.info(id);
+        m_environmentCombo->addItem(map->name, id);
+        const QString tip = map->attribution.isEmpty()
+            ? map->path
+            : tr("%1\n%2").arg(map->attribution, map->path);
+        m_environmentCombo->setItemData(m_environmentCombo->count() - 1, tip, Qt::ToolTipRole);
+    }
+    // A stored id that is not installed shows the map that is drawn in its place.
+    const int index = m_environmentCombo->findData(registry.resolve(m_globalSettings.environmentId));
+    if (index >= 0)
+        m_environmentCombo->setCurrentIndex(index);
+    m_environmentCombo->setEnabled(m_environmentCombo->count() > 0);
+}
+
+void RenderOverlayPanel::syncSceneBackgroundRows()
+{
+    if (!m_viewer3dForm)
+        return;
+    // The environment rows stay: the map lights the PBR material whatever the background.
+    const bool gradient = m_globalSettings.sceneBackground == SceneBackground::Gradient;
+    m_viewer3dForm->setRowVisible(m_sceneBackgroundTopColorButton->parentWidget(), gradient);
+    m_viewer3dForm->setRowVisible(m_sceneBackgroundBottomColorButton->parentWidget(), gradient);
 }

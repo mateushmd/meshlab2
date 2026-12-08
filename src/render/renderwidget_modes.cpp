@@ -175,9 +175,13 @@ RenderWidget::MeshRenderMode RenderWidget::defaultRenderModeForMesh(int meshInde
             ? FillPbrTextureSource::Texture
             : FillPbrTextureSource::Constant;
         mode.fillPbr.roughnessIndex = defaultRoughnessTextureIndex >= 0 ? -1 : defaultRoughnessTextureIndex;
+        // PBR shades smooth whenever the mesh says how: a normal map is baked against the
+        // interpolated vertex normals, and normals read from the file carry the hard edges the
+        // author wanted. Flat, as glTF prescribes, only for a mesh with neither.
         if (faceCount < flatShadingMaxFaces) {
             mode.fillPlain.shading = FillShading::Flat;
-            mode.fillPbr.shading   = FillShading::Flat;
+            if (!hasVertexNormals && defaultNormalTextureIndex < 0)
+                mode.fillPbr.shading = FillShading::Flat;
         }
         mode.pointLighting = false;
         mode.wireLighting = false;
@@ -589,12 +593,21 @@ void RenderWidget::refreshColorSourceAvailability()
 
 int RenderWidget::fillGpuVariantIndexForSettings(const PerMeshRenderSettings &settings) const
 {
-    // PBR relies on UV/material textures for normal/occlusion/roughness maps regardless
-    // of whether albedo comes from texture or a plain color.
-    FillColorSource source = (settings.fillMaterial == FillMaterial::Pbr)
-        ? FillColorSource::Texture
-        : settings.fillPlain.colorSource;
-    switch (source) {
+    // PBR always needs the texture layout, for its maps; the layer's colors or scalar only
+    // when an input reads them.
+    if (settings.fillMaterial == FillMaterial::Pbr) {
+        const PbrFillParams &pbr = settings.fillPbr;
+        using Variant = MeshGpuResourceCache::FillVariant;
+        if (pbr.albedoSource == FillPbrTextureSource::PerFace)
+            return static_cast<int>(Variant::PbrPerFace);
+        const bool scalar = pbr.metallicSource == FillPbrTextureSource::Scalar
+            || pbr.roughnessSource == FillPbrTextureSource::Scalar
+            || pbr.occlusionSource == FillPbrTextureSource::Scalar;
+        if (pbr.albedoSource == FillPbrTextureSource::PerVertex || scalar)
+            return static_cast<int>(Variant::PbrPerVertex);
+        return static_cast<int>(Variant::Texture);
+    }
+    switch (settings.fillPlain.colorSource) {
     case FillColorSource::PerVertex: return static_cast<int>(MeshGpuResourceCache::FillVariant::PerVertex);
     case FillColorSource::PerFace: return static_cast<int>(MeshGpuResourceCache::FillVariant::PerFace);
     case FillColorSource::PerVertexQuality:
@@ -636,6 +649,33 @@ QRhiTexture *RenderWidget::resolveSelectedPbrTexture(
     if (textureIndex >= Document::meshImageCount(meshEntry))
         return nullptr;
 
+    // Through the material slots first: each of their texture references names the image it
+    // uses, and the fill batches of slot s (textureGroupIndex s) carry the textures uploaded
+    // for it. This finds an image whether or not it has a path, which images packed in a
+    // .usdz or a .glb do not.
+    using BatchTexture = QRhiTexture *MeshGpuResourceCache::FillBatchView::*;
+    const auto &materialSlots = meshEntry.materialSet.entries;
+    for (int s = 0; s < int(materialSlots.size()); ++s) {
+        const MeshIOMaterialSlot &slot = materialSlots[size_t(s)];
+        const std::pair<const MeshIOMaterialTextureRef *, BatchTexture> channels[] = {
+            { &slot.baseColorTexture, &MeshGpuResourceCache::FillBatchView::baseColorTexture },
+            { &slot.normalTexture, &MeshGpuResourceCache::FillBatchView::normalTexture },
+            { &slot.occlusionTexture, &MeshGpuResourceCache::FillBatchView::occlusionTexture },
+            { &slot.roughnessTexture, &MeshGpuResourceCache::FillBatchView::roughnessTexture },
+        };
+        for (const auto &[ref, texture] : channels) {
+            if (ref->assetIndex != textureIndex)
+                continue;
+            for (int bi = 0; bi < fillView.batchCount; ++bi) {
+                const auto &batch = fillView.batches[bi];
+                if (batch.textureGroupIndex == s && batch.*texture)
+                    return batch.*texture;
+            }
+        }
+    }
+
+    // Meshes whose slots do not name their images (one texture per material, as OBJ):
+    // match by path.
     const QString wantedPath = normalizeTexturePath(Document::meshTextureSourcePath(meshEntry, textureIndex));
 
     for (int bi = 0; bi < fillView.batchCount; ++bi) {
@@ -671,7 +711,8 @@ static std::pair<QString, QString> fillShaderPaths(FillMaterial material, FillSh
              QStringLiteral(":/shaders/fill_smooth.frag.qsb") };
 }
 
-QRhiGraphicsPipeline *RenderWidget::fillPipelineForSettings(const PerMeshRenderSettings &settings)
+QRhiGraphicsPipeline *RenderWidget::fillPipelineForSettings(
+    const PerMeshRenderSettings &settings, bool farSideOnly)
 {
     if (!m_rhi || !m_srb || !renderTarget())
         return nullptr;
@@ -681,8 +722,13 @@ QRhiGraphicsPipeline *RenderWidget::fillPipelineForSettings(const PerMeshRenderS
         ? settings.fillPbr.shading
         : settings.fillPlain.shading;
 
-    // Key encodes: material * 4 + shading * 2 + backfaceCulling
-    const int key = int(settings.fillMaterial) * 4
+    // Key encodes: farSideOnly * 32 + blending * 8 + material * 4 + shading * 2 + backfaceCulling,
+    // where blending is 0 opaque, else 1 + FillTransparency.
+    const bool transparent = fillIsTransparent(settings);
+    const int blending = transparent ? 1 + int(settings.fillTransparency) : 0;
+    const int key = (farSideOnly ? 32 : 0)
+                  + blending * 8
+                  + int(settings.fillMaterial) * 4
                   + int(effectiveShading) * 2
                   + (settings.fillBackfaceCulling ? 1 : 0);
     auto it = m_fillPipelinesByKey.find(key);
@@ -701,11 +747,24 @@ QRhiGraphicsPipeline *RenderWidget::fillPipelineForSettings(const PerMeshRenderS
         { QRhiShaderStage::Fragment, fs }
     });
     pipeline->setDepthTest(true);
-    pipeline->setDepthWrite(true);
+    // A transparent fill writes no depth, so that its own layers behind the front one still
+    // show. Its opacity is the blend constant's alpha, set at each draw: no shader reads it.
+    pipeline->setDepthWrite(!transparent);
+    if (transparent) {
+        QRhiGraphicsPipeline::TargetBlend blend;
+        blend.enable = true;
+        blend.srcColor = QRhiGraphicsPipeline::ConstantAlpha;
+        blend.srcAlpha = QRhiGraphicsPipeline::ConstantAlpha;
+        const bool additive = settings.fillTransparency == FillTransparency::Additive;
+        blend.dstColor = additive ? QRhiGraphicsPipeline::One : QRhiGraphicsPipeline::OneMinusConstantAlpha;
+        blend.dstAlpha = blend.dstColor;
+        pipeline->setTargetBlends({ blend });
+        pipeline->setFlags(QRhiGraphicsPipeline::UsesBlendConstants);
+    }
     pipeline->setCullMode(
-        settings.fillBackfaceCulling
-            ? QRhiGraphicsPipeline::Back
-            : QRhiGraphicsPipeline::None);
+        farSideOnly ? QRhiGraphicsPipeline::Front
+        : settings.fillBackfaceCulling ? QRhiGraphicsPipeline::Back
+                                       : QRhiGraphicsPipeline::None);
 
     // Flat layout has no per-vertex normal attribute; RS always uses the smooth layout.
     const bool useFlatLayout = (effectiveShading == FillShading::Flat);
@@ -715,14 +774,16 @@ QRhiGraphicsPipeline *RenderWidget::fillPipelineForSettings(const PerMeshRenderS
         inputLayout.setAttributes({
             { 0, 0, QRhiVertexInputAttribute::Float3, 0 },
             { 0, 1, QRhiVertexInputAttribute::Float4, 6 * sizeof(float) },
-            { 0, 2, QRhiVertexInputAttribute::Float3, 10 * sizeof(float) }
+            { 0, 2, QRhiVertexInputAttribute::Float3, 10 * sizeof(float) },
+            { 0, 3, QRhiVertexInputAttribute::Float, 13 * sizeof(float) }
         });
     } else {
         inputLayout.setAttributes({
             { 0, 0, QRhiVertexInputAttribute::Float3, 0 },
             { 0, 1, QRhiVertexInputAttribute::Float3, 3 * sizeof(float) },
             { 0, 2, QRhiVertexInputAttribute::Float4, 6 * sizeof(float) },
-            { 0, 3, QRhiVertexInputAttribute::Float3, 10 * sizeof(float) }
+            { 0, 3, QRhiVertexInputAttribute::Float3, 10 * sizeof(float) },
+            { 0, 4, QRhiVertexInputAttribute::Float, 13 * sizeof(float) }
         });
     }
     pipeline->setVertexInputLayout(inputLayout);
@@ -889,6 +950,9 @@ QRhiShaderResourceBindings *RenderWidget::shaderResourcesForFillTextures(
 {
     if (!m_rhi
         || !m_ubuf
+        || !m_environmentLightUbuf
+        || !m_environmentCube
+        || !m_environmentCubeSampler
         || !m_textureSampler
         || !m_textureSamplerNearest
         || !m_qualityColorMapSampler
@@ -951,7 +1015,16 @@ QRhiShaderResourceBindings *RenderWidget::shaderResourcesForFillTextures(
             5,
             QRhiShaderResourceBinding::FragmentStage,
             resolvedRoughness,
-            sampler)
+            sampler),
+        QRhiShaderResourceBinding::uniformBuffer(
+            6,
+            QRhiShaderResourceBinding::FragmentStage,
+            m_environmentLightUbuf.get()),
+        QRhiShaderResourceBinding::sampledTexture(
+            7,
+            QRhiShaderResourceBinding::FragmentStage,
+            m_environmentCube.get(),
+            m_environmentCubeSampler.get())
     });
     if (!textureSrb->create())
         return m_srb.get();

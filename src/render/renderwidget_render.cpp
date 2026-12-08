@@ -146,6 +146,57 @@ quint32 RenderWidget::allocateDynamicUbufOffset(
     return offset;
 }
 
+void RenderWidget::writeBackdropRecord(
+    float *record,
+    const RenderFramePlan *plan,
+    const QRect &drawnRect,
+    bool environment) const
+{
+    std::fill(record, record + kBackdropRecordFloats, 0.0f);
+    const QColor bottom = m_renderSettings.sceneBackgroundBottomColor;
+    const QColor top = m_renderSettings.sceneBackgroundTopColor;
+    const float colors[8] = { float(bottom.redF()), float(bottom.greenF()), float(bottom.blueF()), 1.0f,
+                              float(top.redF()), float(top.greenF()), float(top.blueF()), 1.0f };
+    std::copy(colors, colors + 8, record);
+    if (!environment || !plan || !m_environmentTexture || plan->viewportRect.isEmpty())
+        return;
+
+    // An orthographic view has parallel rays, which would see one colour of the environment
+    // over the whole view. The background is drawn as a perspective view with the
+    // trackball's field of view instead: it is context, not something measured.
+    QMatrix4x4 proj = plan->proj;
+    if (isOrthographicProjection(proj)) {
+        proj.setToIdentity();
+        proj.perspective(m_trackball.fovYDegrees(),
+                         float(plan->viewportRect.width()) / float(plan->viewportRect.height()),
+                         0.1f, 10.0f);
+    }
+    // The environment is infinitely far, and fixed to the scene, so the rays turn with the
+    // trackball.
+    const QMatrix4x4 ndcToEnvironment = viewToEnvironment(plan->view) * forBackend(proj).inverted();
+    std::copy(ndcToEnvironment.constData(), ndcToEnvironment.constData() + 16, record + 8);
+
+    // From the NDC of the drawn viewport to the plan's. Both rectangles are y down; NDC is y
+    // up except on Vulkan.
+    const QRectF d(drawnRect), t(plan->viewportRect);
+    float *map = record + 24;
+    map[0] = float(d.width() / t.width());
+    map[1] = float(d.height() / t.height());
+    map[2] = float((2.0 * (d.x() - t.x()) + d.width() - t.width()) / t.width());
+    const double dy = 2.0 * (d.y() - t.y()) / t.height();
+    map[3] = m_rhi->isYUpInNDC() ? float(1.0 - map[1] - dy) : float(map[1] + dy - 1.0);
+
+    float *params = record + 28;
+    params[0] = 1.0f;
+    params[1] = std::exp2(m_renderSettings.environmentExposure);
+    // The blurred background reads the level about 32 texels around the horizon.
+    const int levels = m_rhi->mipLevelsForSize(m_environmentTexture->pixelSize());
+    params[2] = m_renderSettings.sceneBackground == SceneBackground::EnvironmentBlurred
+        ? std::clamp(std::log2(float(m_environmentTexture->pixelSize().width()) / 32.0f),
+                     0.0f, float(levels - 1))
+        : 0.0f;
+}
+
 void RenderWidget::setShaderResourcesWithOffset(
     QRhiCommandBuffer *cb,
     QRhiShaderResourceBindings *srb,
@@ -191,8 +242,8 @@ quint32 RenderWidget::uploadMainUbuf(
         lightDir,
         materialOverrides,
         orthographic);
-    // pointParams.y is otherwise unused; the depth-pick shaders read it as the
-    // encoded mesh id and write it to the pick target's alpha channel.
+    // pointParams.y is pass-specific: picking uses a mesh id, while the
+    // geometry prepass uses it to select the normal encoding for Snapshot.
     ubufData[kUbufPointParamsOffset + 1] = pickId;
     // zw is the inverse size of the whole render target, which is not the inverse viewport
     // size in wireParams.zw once the view draws a grid of tiles. Radiance scaling reads a
@@ -591,21 +642,6 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
         processCurrentMeshMask(cb, sz);
     }
 
-    if (m_sceneBackgroundUbuf) {
-        float bgData[8] = {};
-        bgData[0] = m_renderSettings.sceneBackgroundBottomColor.redF();
-        bgData[1] = m_renderSettings.sceneBackgroundBottomColor.greenF();
-        bgData[2] = m_renderSettings.sceneBackgroundBottomColor.blueF();
-        bgData[3] = 1.0f;
-        bgData[4] = m_renderSettings.sceneBackgroundTopColor.redF();
-        bgData[5] = m_renderSettings.sceneBackgroundTopColor.greenF();
-        bgData[6] = m_renderSettings.sceneBackgroundTopColor.blueF();
-        bgData[7] = 1.0f;
-        if (!u)
-            u = m_rhi->nextResourceUpdateBatch();
-        u->updateDynamicBuffer(m_sceneBackgroundUbuf.get(), 0, sizeof(bgData), bgData);
-    }
-
     std::vector<RenderFramePlan> tilePlans;
     tilePlans.reserve(tiles.size());
     for (const ViewTile &tile : tiles) {
@@ -670,6 +706,42 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
         }
     }
 
+    // The backdrop records: the view's, which its tiles share (they are congruent and see
+    // through one camera), then each loupe's.
+    const bool framed = (tilePlans.size() > 1) && !m_captureTransparentBackground;
+    const quint32 backdropStride = m_rhi->ubufAligned(kBackdropRecordFloats * sizeof(float));
+    if (m_sceneBackgroundUbuf) {
+        if (!u)
+            u = m_rhi->nextResourceUpdateBatch();
+        bool environment = false;
+        if (m_renderSettings.sceneBackground == SceneBackground::Gradient)
+            releaseEnvironmentTexture();
+        else
+            environment = ensureEnvironmentTexture(u);
+        float record[kBackdropRecordFloats];
+        const RenderFramePlan *viewPlan = tilePlans.empty() ? nullptr : &tilePlans.front();
+        writeBackdropRecord(record, viewPlan,
+                            framed && viewPlan ? viewPlan->viewportRect : QRect(QPoint(0, 0), sz),
+                            environment);
+        u->updateDynamicBuffer(m_sceneBackgroundUbuf.get(), 0, sizeof(record), record);
+        for (size_t i = 0; i < std::min<size_t>(loupePlans.size(), kBackdropLoupeRecords); ++i) {
+            writeBackdropRecord(record, &loupePlans[i], loupePlans[i].viewportRect, environment);
+            u->updateDynamicBuffer(m_sceneBackgroundUbuf.get(), quint32(1 + i) * backdropStride,
+                                   sizeof(record), record);
+        }
+    }
+
+    bool pbrDrawn = false;
+    for (const std::vector<RenderFramePlan> *plans : { &tilePlans, &loupePlans }) {
+        for (const RenderFramePlan &plan : *plans) {
+            for (const SceneFillDrawItem &item : plan.sceneFill.fillItems)
+                pbrDrawn = pbrDrawn || item.meshSettings.fillMaterial == FillMaterial::Pbr;
+        }
+    }
+    if (!u)
+        u = m_rhi->nextResourceUpdateBatch();
+    updateEnvironmentLighting(u, view, pbrDrawn);
+
     bool anySceneDrawItems = false;
     for (const RenderFramePlan &plan : tilePlans)
         anySceneDrawItems = anySceneDrawItems || plan.hasSceneDrawItems();
@@ -690,7 +762,6 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
 
     // With more than one tile the clear colour is only ever seen in the gaps between them,
     // which is what turns those gaps into a frame.
-    const bool framed = (tilePlans.size() > 1) && !m_captureTransparentBackground;
     const QColor clearColor = m_captureTransparentBackground
         ? QColor(0, 0, 0, 0)
         : (framed
@@ -729,7 +800,7 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
     };
     if (!m_captureTransparentBackground && m_sceneBackgroundPipeline && m_sceneBackgroundSrb) {
         cb->setGraphicsPipeline(m_sceneBackgroundPipeline.get());
-        cb->setShaderResources(m_sceneBackgroundSrb.get());
+        setShaderResourcesWithOffset(cb, m_sceneBackgroundSrb.get(), 0);
         for (const RenderFramePlan &plan : tilePlans)
             drawBackdrop(framed ? plan.rhiViewport() : QRhiViewport(0, 0, float(sz.width()), float(sz.height())));
     }
@@ -739,12 +810,17 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
     const auto drawLayers = [&](const std::vector<RenderFramePlan> &plans) {
         for (const RenderFramePlan &plan : plans) {
             if (plan.hasFillPass())
-                renderSceneFillPass(cb, plan);
+                renderSceneFillPass(cb, plan, false);
         }
         // After every fill, because the cap is depth-tested against the whole scene.
         for (const RenderFramePlan &plan : plans) {
             if (plan.hasFillPass())
                 renderSceneSolidCut(cb, plan);
+        }
+        // Over everything opaque, which they must show through, caps included.
+        for (const RenderFramePlan &plan : plans) {
+            if (plan.hasFillPass())
+                renderSceneFillPass(cb, plan, true);
         }
         for (const RenderFramePlan &plan : plans)
             renderSceneBufferItems(cb, plan, plan.wireItems);
@@ -817,10 +893,13 @@ void RenderWidget::render(QRhiCommandBuffer *cb)
 
     // Each loupe over the finished view: its backdrop, which also resets the depth there, then
     // what its plan holds, in the order the view draws it
-    for (const RenderFramePlan &plan : loupePlans) {
+    for (size_t loupe = 0; loupe < loupePlans.size(); ++loupe) {
+        const RenderFramePlan &plan = loupePlans[loupe];
         if (m_sceneBackgroundPipeline && m_sceneBackgroundSrb) {
             cb->setGraphicsPipeline(m_sceneBackgroundPipeline.get());
-            cb->setShaderResources(m_sceneBackgroundSrb.get());
+            setShaderResourcesWithOffset(
+                cb, m_sceneBackgroundSrb.get(),
+                loupe < size_t(kBackdropLoupeRecords) ? quint32(1 + loupe) * backdropStride : 0);
             drawBackdrop(plan.rhiViewport());
         }
         const std::vector<RenderFramePlan> one{ plan };

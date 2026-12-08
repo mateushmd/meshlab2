@@ -65,14 +65,20 @@ private:
     void updateSettingsPanelGeometry();
     int renderPassPageIndex(RenderPass pass) const;
     void syncViewerSettingsModeUi();
+    // Lists the installed environment maps, selecting the one the settings name.
+    void refillEnvironmentCombo();
+    // Shows the gradient's color rows only when the background is the gradient.
+    void syncSceneBackgroundRows();
     void syncRenderPassUiState();
     void syncFillPbrUiState();
     void syncRadianceScalingRows();
     void syncQualityHistogramUiState();
     void syncEdgeColorUiState();
     void rebuildFillPbrSourceCombos();
+    // The sources `combo` offers: `fixedItems`, then the textures.
     void rebuildFillPbrSourceCombo(
         QComboBox *combo,
+        const QList<QPair<QString, FillPbrTextureSource>> &fixedItems,
         FillPbrTextureSource currentSource,
         int currentTextureIndex);
     void syncFillPbrSourceCombo(
@@ -100,6 +106,15 @@ private:
     QPushButton *m_currentMeshOutlineColorButton = nullptr;
     QPushButton *m_sceneBackgroundTopColorButton = nullptr;
     QPushButton *m_sceneBackgroundBottomColorButton = nullptr;
+    QFormLayout *m_viewer3dForm = nullptr;
+    QFormLayout *m_fillDisplayForm = nullptr;
+    QComboBox *m_sceneBackgroundCombo = nullptr;
+    QComboBox *m_environmentCombo = nullptr;
+    QWidget *m_environmentRow = nullptr;
+    QToolButton *m_environmentResetButton = nullptr;
+    QDoubleSpinBox *m_environmentExposureSpin = nullptr;
+    QDoubleSpinBox *m_environmentIntensitySpin = nullptr;
+    QDoubleSpinBox *m_headlightIntensitySpin = nullptr;
     QPushButton *m_decoratorVertexNormalColorButton = nullptr;
     QPushButton *m_decoratorFaceNormalColorButton = nullptr;
     QPushButton *m_decoratorCurvatureDirPD1ColorButton = nullptr;
@@ -202,6 +217,8 @@ private:
     QComboBox *m_fillNormalSpaceCombo = nullptr;
     QComboBox *m_fillPbrOcclusionCombo = nullptr;
     QComboBox *m_fillPbrRoughnessCombo = nullptr;
+    QComboBox *m_fillPbrMetallicCombo = nullptr;
+    QDoubleSpinBox *m_fillMetallicFactorSpin = nullptr;
     QCheckBox *m_selectionShowVerticesCheck = nullptr;
     QCheckBox *m_selectionShowFacesCheck = nullptr;
     QCheckBox *m_selectionShowEdgesCheck = nullptr;
@@ -210,6 +227,8 @@ private:
     QComboBox *m_uvTextureChannelCombo = nullptr;
     QCheckBox *m_uvTextureNearestCheck = nullptr;
     QCheckBox *m_fillTextureNearestCheck = nullptr;
+    QDoubleSpinBox *m_fillOpacitySpin = nullptr;
+    QComboBox *m_fillTransparencyCombo = nullptr;
     QPushButton *m_uvFillColorButton = nullptr;
     QComboBox *m_uvFillColorSourceCombo = nullptr;
     QComboBox *m_fillShadingCombo = nullptr;

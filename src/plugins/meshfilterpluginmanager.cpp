@@ -3,6 +3,7 @@
 #include "document.h"
 #include "document_internal.h"
 #include "filterparam.h"
+#include "meshscalars.h"
 #include "vcgmesh.h"
 #include <wrap/io_trimesh/io_mask.h>
 #include <vcg/complex/allocate.h>
@@ -23,8 +24,10 @@
 #include <QSet>
 #include <QVector3D>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
+#include <optional>
 
 namespace {
 constexpr QLatin1StringView kKeySeparator("::");
@@ -41,8 +44,9 @@ constexpr QLatin1StringView kKeySeparator("::");
 // the three sides each face carries -- only when the filter says it marks them or some
 // are marked already.
 QString selectionSummaryFor(
-    const VCGMesh &mesh, const QStringList &outputModifies)
+    const Document::MeshEntry &entry, const QStringList &outputModifies)
 {
+    const VCGMesh &mesh = entry.mesh;
     using Sel = vcg::tri::UpdateSelection<VCGMesh>;
 
     QStringList parts;
@@ -55,8 +59,15 @@ QString selectionSummaryFor(
 
     if (mesh.VN() > 0)
         add(Sel::VertexCount(mesh), size_t(mesh.VN()), QObject::tr("vertices"));
-    if (mesh.FN() > 0)
+    // A polygon mesh counts in polygons, as the layer panel does. Counted afresh rather than
+    // read from polygonFaceCount, which is brought up to date only once the run is over.
+    if (mesh.FN() > 0 && entry.polygonFaceCount >= 0) {
+        using Clean = vcg::tri::Clean<VCGMesh>;
+        add(size_t(Clean::CountBitLargePolygons(mesh, true)),
+            size_t(Clean::CountBitLargePolygons(mesh)), QObject::tr("faces"));
+    } else if (mesh.FN() > 0) {
         add(Sel::FaceCount(mesh), size_t(mesh.FN()), QObject::tr("faces"));
+    }
     if (mesh.EN() > 0)
         add(Sel::EdgeCount(mesh), size_t(mesh.EN()), QObject::tr("edges"));
 
@@ -85,6 +96,266 @@ QString selectionSummaryFor(
     if (!parts.isEmpty())
         listed = QObject::tr("%1 and %2").arg(parts.join(QStringLiteral(", ")), listed);
     return QObject::tr("Selection now contains %1.").arg(listed);
+}
+
+// A polygon mesh is stored as triangles whose internal diagonals are faux edges, and most
+// selections are computed per triangle -- by a screen region, a scalar, a dilation -- so a
+// run can leave half a quad selected, which is no face of the polygon mesh at all. Settled
+// per polygon by what the run did to it: a polygon it added a triangle to is taken whole, a
+// polygon it took one from is dropped whole, and the rest stay as they were. Deciding by
+// the change rather than by the result is what lets a subtraction work: growing every
+// partial polygon would put back what an erosion had just taken from half a quad.
+// `before` is the face selection before the run, by face index. Empty -- for a filter that
+// replaces the selection -- or of another size -- a run that changed the number of faces --
+// it leaves nothing to compare, and every partial polygon is taken.
+void keepPolygonsWhole(VCGMesh &m, const std::vector<bool> &before)
+{
+    const size_t n = m.face.size();
+    const bool comparable = before.size() == n;
+    std::vector<bool> now(n), added(n), removed(n);
+    bool anyAdded = false;
+    bool anyRemoved = false;
+    for (size_t i = 0; i < n; ++i) {
+        const VCGFace &f = m.face[i];
+        // A face with no faux edge is a polygon of its own, whole whatever happened to it.
+        if (f.IsD() || !(f.IsF(0) || f.IsF(1) || f.IsF(2))) {
+            now[i] = !f.IsD() && f.IsS();
+            continue;
+        }
+        const bool was = comparable && before[i];
+        now[i] = f.IsS();
+        added[i] = now[i] && !was;
+        removed[i] = !now[i] && was;
+        anyAdded = anyAdded || added[i];
+        anyRemoved = anyRemoved || removed[i];
+    }
+    if (!anyAdded && !anyRemoved)
+        return;
+
+    const bool hadFF = m.face.IsFFAdjacencyEnabled();
+    if (!hadFF)
+        m.face.EnableFFAdjacency();
+    vcg::tri::UpdateTopology<VCGMesh>::FaceFace(m);
+    // The polygons the given faces belong to.
+    const auto polygonsOf = [&](const std::vector<bool> &faces) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!m.face[i].IsD())
+                faces[i] ? m.face[i].SetS() : m.face[i].ClearS();
+        }
+        vcg::tri::UpdateSelection<VCGMesh>::FacePolygonExpand(m);
+        std::vector<bool> polygons(n);
+        for (size_t i = 0; i < n; ++i)
+            polygons[i] = !m.face[i].IsD() && m.face[i].IsS();
+        return polygons;
+    };
+    const std::vector<bool> taken = anyAdded ? polygonsOf(added) : std::vector<bool>(n);
+    const std::vector<bool> dropped = anyRemoved ? polygonsOf(removed) : std::vector<bool>(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (!m.face[i].IsD())
+            (taken[i] || (now[i] && !dropped[i])) ? m.face[i].SetS() : m.face[i].ClearS();
+    }
+    if (!hadFF)
+        m.face.DisableFFAdjacency();
+}
+
+// ---------------------------------------------------------------------------
+// Naming the scalars a filter writes. See docs/design/data_model.md, Named scalars.
+// ---------------------------------------------------------------------------
+
+constexpr QLatin1StringView kScalarCurrent("@current");
+constexpr QLatin1StringView kScalarScratch("@scratch");
+constexpr QLatin1StringView kScalarResult("@result");
+constexpr QLatin1StringView kScalarParameter("@parameter:");
+
+// One element kind of the current layer whose scalar a run writes or uses as scratch.
+struct ScalarOutputRun {
+    MeshScalars::Element element;
+    // What the new scalar is called, or @scratch; and what the current one was called.
+    QString name;
+    QString previousName;
+    // The scalar the run would otherwise lose: the current one, when a new name replaces it
+    // or the run only borrows the storage.
+    std::optional<MeshScalars::Aside> aside;
+};
+
+struct ScalarNaming {
+    std::uint64_t meshId = 0;
+    std::uint64_t geometryRevision = 0;
+    std::uint64_t scalarRevision = 0;
+    std::vector<ScalarOutputRun> runs;
+};
+
+QString resolvedScalarName(const MeshFilterDescriptor &descriptor, MeshScalars::Element element,
+                           const FilterParams &params, const Document::MeshEntry &entry)
+{
+    const auto it = descriptor.scalarOutputs.constFind(MeshScalars::elementKey(element));
+    // Named after the filter until its manifest names what it writes.
+    if (it == descriptor.scalarOutputs.constEnd())
+        return descriptor.id;
+    const MeshFilterScalarOutput &out = it.value();
+    // The table is keyed by an enum's option ids, or by "true" and "false": the values are
+    // normalized before the run, and a bool reads as either.
+    if (!out.parameter.isEmpty())
+        return out.names.value(params.getEnum(out.parameter), descriptor.id);
+    const auto nameOf = [&](MeshScalars::Element e) {
+        const QString name = MeshScalars::currentName(entry, e);
+        return name.isEmpty() ? QString::fromLatin1(MeshScalars::kDefaultName) : name;
+    };
+    if (out.name == QLatin1String("@vertex"))
+        return nameOf(MeshScalars::Element::Vertex);
+    if (out.name == QLatin1String("@face"))
+        return nameOf(MeshScalars::Element::Face);
+    if (out.name.startsWith(kScalarParameter)) {
+        const QString name = params.getString(out.name.mid(kScalarParameter.size())).trimmed();
+        return name.isEmpty() ? QString(kScalarCurrent) : name;
+    }
+    return out.name;
+}
+
+// Before the run: a name the current layer cannot take -- one the user typed that is no valid
+// name (MeshScalars::isValidName), or one another attribute of that element already has --
+// fails the run.
+bool checkScalarNames(const MeshFilterDescriptor &descriptor, const FilterParams &params, const Document &doc,
+                      QString &error)
+{
+    const int index = doc.currentMeshIndex();
+    if (index < 0 || index >= doc.meshCount())
+        return true;
+    const Document::MeshEntry &entry = doc.mesh(index);
+    for (MeshScalars::Element element : MeshScalars::kElements) {
+        if (!descriptor.scalarOutputs.contains(MeshScalars::elementKey(element)))
+            continue;
+        const QString name = resolvedScalarName(descriptor, element, params, entry);
+        if (name.startsWith(QLatin1Char('@')))
+            continue;
+        if (!MeshScalars::isValidName(name, &error))
+            return false;
+        if (MeshScalars::nameInUse(entry.mesh, element, name)
+            && !MeshScalars::storedNames(entry.mesh, element).contains(name)) {
+            error = QObject::tr("'%1' already has a %2 attribute named '%3' that is not a scalar.")
+                        .arg(entry.name, MeshScalars::elementLabel(element), name);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Before the run: the kinds the filter writes (VQ, FQ, EQ) or borrows (@scratch), on the
+// current layer, which is the one output codes describe; and the scalars it would lose.
+ScalarNaming setScalarsAside(const MeshFilterDescriptor &descriptor, const FilterParams &params,
+                             Document &doc)
+{
+    ScalarNaming naming;
+    const int index = doc.currentMeshIndex();
+    if (index < 0 || index >= doc.meshCount())
+        return naming;
+    Document::MeshEntry &entry = doc.mesh(index);
+    naming.meshId = entry.meshId;
+    naming.geometryRevision = entry.geometryRevision;
+    naming.scalarRevision = entry.scalarRevision;
+    static const std::array<std::pair<QLatin1StringView, MeshScalars::Element>, 3> codes { {
+        { QLatin1StringView("VQ"), MeshScalars::Element::Vertex },
+        { QLatin1StringView("FQ"), MeshScalars::Element::Face },
+        { QLatin1StringView("EQ"), MeshScalars::Element::Edge },
+    } };
+    for (const auto &[code, element] : codes) {
+        if (!descriptor.outputModifies.contains(code)
+            && !descriptor.scalarOutputs.contains(MeshScalars::elementKey(element))) {
+            continue;
+        }
+        ScalarOutputRun run { element, resolvedScalarName(descriptor, element, params, entry),
+                              MeshScalars::currentName(entry, element), {} };
+        // An edit in place keeps the scalar's name, the scalar filters set names themselves, and
+        // an option that writes nothing to this element leaves its scalar alone.
+        if (run.name == kScalarCurrent)
+            continue;
+        if (run.name == kScalarScratch || run.name != run.previousName)
+            run.aside.emplace(entry, element);
+        naming.runs.push_back(std::move(run));
+    }
+    return naming;
+}
+
+// After a run that changed nothing, or failed: free what was set aside.
+void dropScalarsAside(Document &doc, ScalarNaming &naming)
+{
+    const int index = doc.indexOfMeshId(naming.meshId);
+    for (ScalarOutputRun &run : naming.runs) {
+        if (run.aside && index >= 0)
+            run.aside->drop(doc.mesh(index));
+    }
+    naming.runs.clear();
+}
+
+// After a successful run: name what it wrote, keep what it replaced under its own name,
+// put back what it borrowed. A layer the run did not touch keeps its scalars as they were.
+void nameScalarsAfterRun(Document &doc, ScalarNaming &naming, MeshFilterRunResult &result)
+{
+    QStringList &infoMessages = result.infoMessages;
+    const int index = doc.indexOfMeshId(naming.meshId);
+    if (index < 0 || naming.runs.empty())
+        return;
+    Document::MeshEntry &entry = doc.mesh(index);
+    if (entry.geometryRevision == naming.geometryRevision && entry.scalarRevision == naming.scalarRevision) {
+        dropScalarsAside(doc, naming);
+        return;
+    }
+    QStringList changes;
+    for (ScalarOutputRun &run : naming.runs) {
+        const MeshScalars::Element element = run.element;
+        const QString kind = MeshScalars::elementLabel(element);
+        if (run.name == kScalarResult) {
+            run.name = result.scalarNames.value(MeshScalars::elementKey(element), QString(kScalarCurrent));
+            // Nothing written there, or the same name: the scalar keeps its name.
+            if (run.name == kScalarCurrent || run.name == run.previousName) {
+                if (run.aside)
+                    run.aside->drop(entry);
+                continue;
+            }
+        }
+        if (run.name == kScalarScratch) {
+            if (run.aside && run.aside->holds()) {
+                if (!run.aside->restore(entry)) {
+                    infoMessages << QObject::tr("The %1 scalar '%2' could not be put back: the filter rebuilt the %1s.")
+                                        .arg(kind, run.aside->name());
+                }
+            } else {
+                entry.ioMask &= ~MeshScalars::ioMaskBit(element);
+                entry.currentScalarNames[size_t(element)].clear();
+            }
+            changes << QObject::tr("put back the %1 scalar the filter used as working storage").arg(kind);
+            continue;
+        }
+        if (!MeshScalars::hasCurrent(entry, element)) {
+            if (run.aside)
+                run.aside->drop(entry);
+            continue;
+        }
+        if (run.name == run.previousName)
+            continue;
+        // The same name replaces the scalar it names, current or stored.
+        if (MeshScalars::storedNames(entry.mesh, element).contains(run.name)) {
+            MeshScalars::removeStored(entry.mesh, element, run.name.toStdString());
+            infoMessages << QObject::tr("The new %1 scalar replaces the one named '%2'.").arg(kind, run.name);
+        }
+        // A scalar the run stored itself under the previous name (a filter that computes two
+        // quantities and keeps the one not chosen) is newer than the one set aside.
+        if (run.aside && run.aside->holds()
+            && MeshScalars::storedNames(entry.mesh, element).contains(run.aside->name())) {
+            run.aside->drop(entry);
+        }
+        if (run.aside && run.aside->holds() && run.aside->keep(entry)) {
+            infoMessages << QObject::tr("The %1 scalar is now '%2'; the previous one is kept as '%3'.")
+                                .arg(kind, run.name, run.previousName);
+        }
+        entry.currentScalarNames[size_t(element)] = run.name;
+        changes << QObject::tr("the %1 scalar is '%2'").arg(kind, run.name);
+    }
+    naming.runs.clear();
+    // A revision of its own, so that the step's undo state holds what was kept and named even
+    // when the filter marked only its geometry.
+    if (!changes.isEmpty())
+        doc.markMeshScalarChanged(index, QObject::tr("Scalars of '%1': %2").arg(entry.name, changes.join(QStringLiteral("; "))));
 }
 
 // ---------------------------------------------------------------------------
@@ -719,10 +990,12 @@ QVariant defaultValueForParameter(const MeshFilterParameterDescriptor &parameter
     case MeshFilterParameterType::RenderState:
     case MeshFilterParameterType::VisibilitySet:
         return QString();
-    case MeshFilterParameterType::Enum:
-        if (!parameter.enumOptions.empty())
-            return parameter.enumOptions.front().id;
+    case MeshFilterParameterType::Enum: {
+        const std::vector<MeshFilterEnumOption> options = resolvedEnumOptions(parameter);
+        if (!options.empty())
+            return options.front().id;
         return QString();
+    }
     case MeshFilterParameterType::Color:
         return QColor(Qt::white);
     case MeshFilterParameterType::Point3f:
@@ -1023,6 +1296,8 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
             parameterError
         };
     }
+    if (!checkScalarNames(*targetDescriptor, FilterParams(normalizedParameters), doc, parameterError))
+        return { false, false, parameterError };
 
     const int originalCurrentMeshIndex = doc.currentMeshIndex();
     ScriptAction scriptAction;
@@ -1053,6 +1328,9 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
     const FilterParams typedParams(normalizedParameters);
     const CleanupApplicationResult preCleanup =
         applyCleanupActions(targetDescriptor->preRunCleanup, typedParams, doc, originalCurrentMeshIndex, true);
+    // The scalars the run will replace or borrow, set aside inside the step so that a
+    // rolled-back run takes their copies back with it.
+    ScalarNaming scalarNaming = setScalarsAside(*targetDescriptor, typedParams, doc);
 
     // Framework-level incremental selection: save the current vertex/face/edge selection
     // bits before running the filter, then OR them back afterwards.
@@ -1100,9 +1378,17 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
         && typedParams.getEnum(QString::fromLatin1(TransformResults::kParameterId))
                == QLatin1String(TransformResults::kBakePositions);
     QHash<std::uint64_t, QMatrix4x4> transformBefore;
+    // The face selection of every polygon mesh, for keepPolygonsWhole.
+    QHash<std::uint64_t, std::vector<bool>> polygonSelectionBefore;
     for (int i = 0; i < doc.meshCount(); ++i) {
         const Document::MeshEntry &entry = doc.mesh(i);
         selectionRevisionBefore.insert(entry.meshId, entry.selectionRevision);
+        if (entry.polygonFaceCount >= 0) {
+            std::vector<bool> &faces = polygonSelectionBefore[entry.meshId];
+            faces.reserve(entry.mesh.face.size());
+            for (const VCGFace &f : entry.mesh.face)
+                faces.push_back(!f.IsD() && f.IsS());
+        }
         meshNamesBefore << entry.name;
         meshIdsBefore.insert(entry.meshId);
         if (bakeTransforms)
@@ -1154,12 +1440,18 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
             }
         }
         if (!result.success) {
+            dropScalarsAside(doc, scalarNaming);
             // Only roll back a step we opened ourselves: inside an outer transaction
             // this would discard the caller's entire step, not just this one run.
             if (ownUndoStep)
                 doc.endUndoStep(false, true);
             return result;
         }
+
+        if (result.documentModified)
+            nameScalarsAfterRun(doc, scalarNaming, result);
+        else
+            dropScalarsAside(doc, scalarNaming);
 
         // The filter assigned its matrix like any other; turning it into vertex positions is
         // the framework's, for every layer the run moved. Layers the run created keep the
@@ -1170,6 +1462,19 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
                 const auto previous = transformBefore.constFind(entry.meshId);
                 if (previous != transformBefore.constEnd() && previous.value() != entry.transform)
                     doc.freezeMeshTransform(i);
+            }
+        }
+
+        // Before the incremental OR-back: the saved selection is whole polygons already, and a
+        // filter that can be incremental computes its selection from nothing, so what it
+        // selected is all new -- an empty `before` says so.
+        for (int i = 0; i < doc.meshCount(); ++i) {
+            Document::MeshEntry &entry = doc.mesh(i);
+            const auto before = polygonSelectionBefore.constFind(entry.meshId);
+            if (before != polygonSelectionBefore.constEnd()
+                && selectionRevisionBefore.value(entry.meshId) != entry.selectionRevision) {
+                keepPolygonsWhole(entry.mesh, targetDescriptor->incrementalSelection
+                                                  ? std::vector<bool>() : before.value());
             }
         }
 
@@ -1209,7 +1514,7 @@ MeshFilterRunResult MeshFilterPluginManager::runFilter(
                 continue;
             }
             const QString summary =
-                selectionSummaryFor(entry.mesh, targetDescriptor->outputModifies);
+                selectionSummaryFor(entry, targetDescriptor->outputModifies);
             if (!summary.isEmpty())
                 selectionSummaries.push_back({ entry.name, summary });
         }
@@ -1432,16 +1737,18 @@ bool MeshFilterPluginManager::convertParameterValue(
             errorMessage = QObject::tr("%1 must be an integer value.").arg(prefix);
             return false;
         }
-        if (parameter.minValue.isValid() && value < parameter.minValue.toLongLong()) {
+        const QVariant minValue = parameter.hardMin();
+        const QVariant maxValue = parameter.hardMax();
+        if (minValue.isValid() && value < minValue.toLongLong()) {
             errorMessage = QObject::tr("%1 is below minimum (%2).")
                                .arg(prefix)
-                               .arg(parameter.minValue.toLongLong());
+                               .arg(minValue.toLongLong());
             return false;
         }
-        if (parameter.maxValue.isValid() && value > parameter.maxValue.toLongLong()) {
+        if (maxValue.isValid() && value > maxValue.toLongLong()) {
             errorMessage = QObject::tr("%1 is above maximum (%2).")
                                .arg(prefix)
-                               .arg(parameter.maxValue.toLongLong());
+                               .arg(maxValue.toLongLong());
             return false;
         }
         outputValue = static_cast<int>(value);
@@ -1484,16 +1791,18 @@ bool MeshFilterPluginManager::convertParameterValue(
             errorMessage = QObject::tr("%1 must be a finite numeric value.").arg(prefix);
             return false;
         }
-        if (parameter.minValue.isValid() && value < parameter.minValue.toDouble()) {
+        const QVariant minValue = parameter.hardMin();
+        const QVariant maxValue = parameter.hardMax();
+        if (minValue.isValid() && value < minValue.toDouble()) {
             errorMessage = QObject::tr("%1 is below minimum (%2).")
                                .arg(prefix)
-                               .arg(parameter.minValue.toDouble());
+                               .arg(minValue.toDouble());
             return false;
         }
-        if (parameter.maxValue.isValid() && value > parameter.maxValue.toDouble()) {
+        if (maxValue.isValid() && value > maxValue.toDouble()) {
             errorMessage = QObject::tr("%1 is above maximum (%2).")
                                .arg(prefix)
-                               .arg(parameter.maxValue.toDouble());
+                               .arg(maxValue.toDouble());
             return false;
         }
         outputValue = value;
@@ -1543,10 +1852,13 @@ bool MeshFilterPluginManager::convertParameterValue(
         return true;
     case MeshFilterParameterType::Enum: {
         const QString value = inputValue.toString();
-        const bool valid =
-            std::any_of(parameter.enumOptions.begin(),
-                        parameter.enumOptions.end(),
-                        [&value](const MeshFilterEnumOption &option) { return option.id == value; });
+        const std::vector<MeshFilterEnumOption> options = resolvedEnumOptions(parameter);
+        // A source with nothing to list (no environment map installed) takes the empty value,
+        // so the filter can still run whenever the parameter does not matter, and says so
+        // itself when it does.
+        const bool valid = (options.empty() && !parameter.enumOptionsSource.isEmpty() && value.isEmpty())
+            || std::any_of(options.begin(), options.end(),
+                           [&value](const MeshFilterEnumOption &option) { return option.id == value; });
         if (!valid) {
             errorMessage = QObject::tr("%1 has invalid option '%2'.").arg(prefix, value);
             return false;

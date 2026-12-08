@@ -2,6 +2,7 @@
 
 #include "meshioplugin.h"
 #include "meshiopluginmanager.h"
+#include "meshscalars.h"
 
 #include <wrap/io_trimesh/io_mask.h>
 #include <vcg/complex/allocate.h>
@@ -45,6 +46,7 @@ constexpr int kDefaultMaxPoints = 30'000'000;
 constexpr auto kClassification = "classification";
 constexpr auto kReturnNumber = "return_number";
 constexpr auto kNumberOfReturns = "number_of_returns";
+constexpr auto kIntensity = "intensity";        // the current scalar, as read
 constexpr auto kScanAngle = "scan_angle";       // float, degrees
 constexpr auto kUserData = "user_data";
 constexpr auto kPointSourceId = "point_source_id";
@@ -53,10 +55,13 @@ constexpr auto kGpsTime = "gps_time";           // float, seconds after the file
 // The flag bits, as LAS 1.4 lays them out: 1 synthetic, 2 key-point, 8 overlap. Withheld
 // points (4) are not read.
 constexpr auto kFlags = "flags";
+// The scanner's mirror direction, 0 or 1, which flips at the end of every scanline: with the
+// points in file order it marks the scanlines (CGAL's scanline_orient_normals reads it so).
+constexpr auto kScanDirection = "scan_direction";
 
-constexpr int kIntFieldCount = 7;
+constexpr int kIntFieldCount = 8;
 constexpr const char *kIntFields[kIntFieldCount] = { kClassification, kReturnNumber, kNumberOfReturns,
-    kUserData, kPointSourceId, kNearInfrared, kFlags };
+    kUserData, kPointSourceId, kNearInfrared, kFlags, kScanDirection };
 
 // One load option per field, which reads it or leaves it out: on by default, but for GPS time
 // (kKeepGpsTime, declared on its own). Every option is declared for every file, whether or not
@@ -77,6 +82,7 @@ constexpr auto kKeepUserData = "keepUserData";
 constexpr auto kKeepPointSourceId = "keepPointSourceId";
 constexpr auto kKeepNearInfrared = "keepNearInfrared";
 constexpr auto kKeepFlags = "keepFlags";
+constexpr auto kKeepScanDirection = "keepScanDirection";
 constexpr FieldOption kFieldOptions[] = {
     { kKeepIntensity, QT_TR_NOOP("Keep intensity"), QT_TR_NOOP("Each point's intensity, as the vertex scalar.") },
     { kKeepColor, QT_TR_NOOP("Keep color"), QT_TR_NOOP("Each point's RGB, as the vertex color.") },
@@ -93,10 +99,13 @@ constexpr FieldOption kFieldOptions[] = {
         QT_TR_NOOP("The near-infrared channel (point formats 8 and 10), as the attribute `near_infrared`.") },
     { kKeepFlags, QT_TR_NOOP("Keep flags"),
         QT_TR_NOOP("The synthetic, key-point and overlap bits, as the attribute `flags` (1, 2 and 8).") },
+    { kKeepScanDirection, QT_TR_NOOP("Keep scan direction"),
+        QT_TR_NOOP("The scan direction flag, 0 or 1, as the attribute `scan_direction`: it flips at the end of every "
+                   "scanline, which Orient Point Cloud Normals by Scanlines reads.") },
 };
 // The option each integer field is read under.
 constexpr const char *kIntFieldOption[kIntFieldCount] = { kKeepClassification, kKeepReturns, kKeepReturns,
-    kKeepUserData, kKeepPointSourceId, kKeepNearInfrared, kKeepFlags };
+    kKeepUserData, kKeepPointSourceId, kKeepNearInfrared, kKeepFlags, kKeepScanDirection };
 
 // LAS 1.4's scan angle counts 0.006 degrees.
 constexpr double kExtendedScanAngleStep = 0.006;
@@ -354,6 +363,7 @@ public:
                 hasNearInfrared(format) ? int(point->rgb[3]) : 0,
                 extended ? int(point->extended_classification_flags & 0xb)
                          : int(point->synthetic_flag) | int(point->keypoint_flag) << 1,
+                int(point->scan_direction_flag),
             };
             for (int f = 0; f < kIntFieldCount; ++f) {
                 if (!intKept[f])
@@ -417,6 +427,8 @@ public:
         if (hasWaveform(format))
             context.messages << QObject::tr("The file's waveform packets were not read.");
         context.unit = fileUnit(*header, context.messages);
+        if (intensity)
+            context.currentScalarNames[size_t(MeshScalars::Element::Vertex)] = QString::fromLatin1(kIntensity);
         if (outLoadMask)
             *outLoadMask = loadMask;
         return 0;
@@ -426,8 +438,9 @@ public:
     // above 31, more than 7 returns, a scan angle beyond +-90 degrees, near-infrared, or more
     // than 4 billion points. Coordinates are true ones (the document origin added back, in
     // double) at 0.001 file units, offset by the origin or, without one, by the points' lowest
-    // corner; the scalar becomes intensity, clamped to 0..65535; color is scaled to 16 bits;
-    // the named attributes load() makes are written back to their fields.
+    // corner; the scalar called intensity (else the current one) is written as intensity,
+    // clamped to 0..65535; color is scaled to 16 bits; the named attributes and scalars load()
+    // makes are written back to their fields.
     int save(const QString &filename, VCGMesh &mesh, const MeshIOSaveOptions &options,
         vcg::CallBackPos *cb) const override
     {
@@ -438,17 +451,25 @@ public:
         const bool writeIntensity = mask & Mask::IOM_VERTQUALITY;
 
         auto findInt = [&](const char *name) { return Alloc::FindPerVertexAttribute<int>(mesh, name); };
-        auto findFloat = [&](const char *name) { return Alloc::FindPerVertexAttribute<float>(mesh, name); };
         std::array<VCGMesh::PerVertexAttributeHandle<int>, kIntFieldCount> ints;
         for (int f = 0; f < kIntFieldCount; ++f)
             ints[f] = findInt(kIntFields[f]);
         auto intValue = [&](int f, const VCGVertex &v) {
             return Alloc::IsValidHandle(mesh, ints[f]) ? ints[f][v] : 0;
         };
-        auto scanAngle = findFloat(kScanAngle);
-        auto gpsTime = findFloat(kGpsTime);
-        const bool hasScanAngle = Alloc::IsValidHandle(mesh, scanAngle);
-        const bool hasGps = Alloc::IsValidHandle(mesh, gpsTime);
+        // The scalars written to fields of their own, found by name wherever the layer keeps
+        // them: in Q() when current -- which the mask may leave out, as every format does -- or
+        // in a stored scalar, always written. Intensity, without a scalar of that name, is the
+        // current one, unless that is written in a field of its own.
+        const QString current = writeIntensity ? options.currentScalarNames[size_t(MeshScalars::Element::Vertex)] : QString();
+        MeshScalars::VertexField scanAngle = MeshScalars::vertexField(mesh, current, kScanAngle);
+        MeshScalars::VertexField gpsTime = MeshScalars::vertexField(mesh, current, kGpsTime);
+        MeshScalars::VertexField intensity = MeshScalars::vertexField(mesh, current, kIntensity);
+        if (!intensity.present && !current.isEmpty() && current != QLatin1String(kScanAngle)
+            && current != QLatin1String(kGpsTime))
+            intensity.present = intensity.current = true;
+        const bool hasScanAngle = scanAngle.present;
+        const bool hasGps = gpsTime.present;
         const bool hasNir = Alloc::IsValidHandle(mesh, ints[5]);
 
         vcg::Box3d bounds;
@@ -460,7 +481,7 @@ public:
             bounds.Add(vcg::Point3d::Construct(v.cP()) + options.origin);
             ++pointCount;
             needs14 = needs14 || intValue(0, v) > 31 || intValue(1, v) > 7 || intValue(2, v) > 7
-                || (hasScanAngle && std::abs(scanAngle[v]) > 90.5f);
+                || (hasScanAngle && std::abs(scanAngle(v)) > 90.5f);
         }
         if (pointCount == 0)
             return kErrSaveNoPoints;
@@ -512,17 +533,18 @@ public:
             point->X = laszip_I32(std::lround((p[0] - offset[0]) / scale));
             point->Y = laszip_I32(std::lround((p[1] - offset[1]) / scale));
             point->Z = laszip_I32(std::lround((p[2] - offset[2]) / scale));
-            if (writeIntensity)
-                point->intensity = laszip_U16(std::clamp(std::lround(v.cQ()), 0L, 65535L));
+            if (intensity.present)
+                point->intensity = laszip_U16(std::clamp(std::lround(intensity(v)), 0L, 65535L));
             const int classification = intValue(0, v), returnNumber = intValue(1, v), returns = intValue(2, v);
             const int flags = intValue(6, v);
-            const double angle = hasScanAngle ? scanAngle[v] : 0.0;
+            const double angle = hasScanAngle ? scanAngle(v) : 0.0;
             // In 1.4, LASzip wants the legacy classification 0 or the extended one.
             point->classification = laszip_U8(classification >= 0 && classification <= 31 ? classification : 0);
             point->return_number = laszip_U8(std::clamp(returnNumber, 0, 7));
             point->number_of_returns = laszip_U8(std::clamp(returns, 0, 7));
             point->synthetic_flag = flags & 1;
             point->keypoint_flag = (flags >> 1) & 1;
+            point->scan_direction_flag = intValue(7, v) != 0;
             point->scan_angle_rank = laszip_I8(std::clamp(std::lround(angle), -90L, 90L));
             point->user_data = laszip_U8(std::clamp(intValue(3, v), 0, 255));
             point->point_source_ID = laszip_U16(std::clamp(intValue(4, v), 0, 65535));
@@ -535,7 +557,7 @@ public:
                 point->extended_scan_angle = laszip_I16(std::clamp(std::lround(angle / kExtendedScanAngleStep), -30000L, 30000L));
             }
             if (hasGps)
-                point->gps_time = gpsTime[v];
+                point->gps_time = gpsTime(v);
             if (writeColor) {
                 point->rgb[0] = laszip_U16(v.cC()[0] * 257);
                 point->rgb[1] = laszip_U16(v.cC()[1] * 257);

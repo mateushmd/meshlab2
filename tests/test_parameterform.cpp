@@ -85,7 +85,9 @@ private slots:
     void enabledWhenGatesOnABool();
     void enabledWhenSupportsNegation();
     void enabledWhenIgnoresBadReferences();
+    void enabledWhenGatesOnAnEnumOption();
     void point3fRoleChoosesThePresetList();
+    void rotationOpensOnTheViewsEnvironment();
     void optionalMeshReferenceOffersNone();
     void textureReferenceNamesItsZeroChoice();
     void visibilitySetParametersOfferTheSetsByName();
@@ -489,6 +491,31 @@ void ParameterFormTests::enabledWhenSupportsNegation()
     QVERIFY(builder.bindingById(QStringLiteral("manualValue"))->editor->isEnabled());
 }
 
+// `mode=b|c` enables a row while the enum holds one of the options named.
+void ParameterFormTests::enabledWhenGatesOnAnEnumOption()
+{
+    QWidget host;
+    auto *layout = new QFormLayout(&host);
+    ParameterFormBuilder builder(layout, &host);
+
+    auto gate = makeParam(QStringLiteral("mode"), MeshFilterParameterType::Enum, QStringLiteral("a"));
+    gate.enumOptions = { { QStringLiteral("a"), QStringLiteral("Alpha") },
+                         { QStringLiteral("b"), QStringLiteral("Beta") },
+                         { QStringLiteral("c"), QStringLiteral("Gamma") } };
+    auto gated = makeParam(QStringLiteral("detail"), MeshFilterParameterType::Double, 1.0);
+    gated.enabledWhen = QStringLiteral("mode=b|c");
+    builder.build({ gate, gated });
+
+    auto *combo = qobject_cast<QComboBox *>(builder.bindingById(QStringLiteral("mode"))->editor);
+    QVERIFY(combo);
+    QVERIFY(!builder.bindingById(QStringLiteral("detail"))->editor->isEnabled());
+    combo->setCurrentIndex(combo->findData(QStringLiteral("c")));
+    QVERIFY(builder.bindingById(QStringLiteral("detail"))->editor->isEnabled());
+    QVERIFY(builder.bindingById(QStringLiteral("detail"))->formLabel->isEnabled());
+    combo->setCurrentIndex(combo->findData(QStringLiteral("a")));
+    QVERIFY(!builder.bindingById(QStringLiteral("detail"))->editor->isEnabled());
+}
+
 // A typo must not leave a control greyed out with no way to re-enable it.
 void ParameterFormTests::enabledWhenIgnoresBadReferences()
 {
@@ -532,8 +559,35 @@ void ParameterFormTests::point3fRoleChoosesThePresetList()
                            QStringLiteral("Y Axis"), QStringLiteral("Z Axis"),
                            QStringLiteral("View Direction") }));
     QVERIFY(presetsFor(QStringLiteral("direction")).contains(QStringLiteral("-X Axis")));
+    QCOMPARE(presetsFor(QStringLiteral("rotation")),
+             QStringList({ QStringLiteral("Custom"), QStringLiteral("None"),
+                           QStringLiteral("View's Environment") }));
     // Unspecified means "point", which offers places rather than orientations.
     QVERIFY(presetsFor(QString()).contains(QStringLiteral("Mesh BBox Center")));
+}
+
+// A rotation parameter opening on the view's environment holds its orientation as a rotation
+// vector, the axis scaled by the angle in degrees: what the AO filter reads to light as the
+// view does.
+void ParameterFormTests::rotationOpensOnTheViewsEnvironment()
+{
+    Document doc;
+    QWidget host;
+    auto *layout = new QFormLayout(&host);
+    ParameterFormBuilder builder(layout, &host);
+    ParameterFormBuilder::ViewContext view;
+    view.environmentOrientation = QQuaternion::fromAxisAndAngle(QVector3D(0, 0, 1), 90.0f)
+                                * QQuaternion::fromAxisAndAngle(QVector3D(0, 1, 0), 30.0f);
+    builder.setContext({ &doc, [view] { return view; }, {}, {} });
+    auto p = makeParam(QStringLiteral("turn"), MeshFilterParameterType::Point3f, QVector3D());
+    p.point3fRole = QStringLiteral("rotation");
+    p.point3fDefaultPreset = QStringLiteral("viewEnvironment");
+    builder.build({ p });
+
+    const QVector3D v = builder.values().value(QStringLiteral("turn")).value<QVector3D>();
+    const QQuaternion back = QQuaternion::fromAxisAndAngle(v.normalized(), v.length());
+    QVERIFY2(std::abs(QQuaternion::dotProduct(back, view.environmentOrientation)) > 0.9999f,
+             qPrintable(QStringLiteral("%1 %2 %3").arg(v.x()).arg(v.y()).arg(v.z())));
 }
 
 // A texture reference's choice 0 is "Automatic (per-face assignment)" unless the

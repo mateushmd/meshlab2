@@ -130,6 +130,12 @@ struct MeshIOSaveOptions
     // other format writes the coordinates as the layer holds them, relative to it.
     // Document::saveMesh fills it in.
     vcg::Point3d origin = vcg::Point3d(0, 0, 0);
+    // The names of the layer's current scalars -- the values in Q() -- indexed by
+    // MeshScalars::Element (vertex, face, edge): "quality" for one nobody named, empty for an
+    // element that has none. For the formats that can record them; the scalars that are not
+    // current are the mesh's named float attributes (MeshScalars::storedNames). Document::saveMesh
+    // fills it in.
+    std::array<QString, 3> currentScalarNames;
 };
 
 // What a load is told, and tells back, besides the mesh.
@@ -152,6 +158,16 @@ struct MeshIOLoadContext
     // Out: what the load did that the log should keep -- the importer's progress callback
     // only shows a passing line.
     QStringList messages;
+    // Out, from a format that holds scenes (holdsScenes): how many layers loadScene would make
+    // of the file that load() has just merged into one. Above 1 the Document says that Import
+    // Layers reads them apart.
+    int sceneLayerCount = 0;
+    // Out: what the file calls the scalars it loaded into Q(), indexed by MeshScalars::Element
+    // (vertex, face, edge); empty for the default name, "quality". The scalars that are not
+    // current are loaded as named float attributes, under names that are identifiers
+    // (MeshScalars::isValidName). The Document refuses a current name that is not one, or that
+    // an attribute of the element already has.
+    std::array<QString, 3> currentScalarNames;
 };
 
 // Whether a box lies too far from zero for float coordinates: the float step at its centre is
@@ -226,6 +242,8 @@ struct MeshIOSceneLayer
     QMatrix4x4 transform;
     QString label;
     bool visible = true;
+    // As MeshIOLoadContext::currentScalarNames, for this layer.
+    std::array<QString, 3> currentScalarNames;
 };
 
 struct MeshIOTextureContext;
@@ -239,7 +257,22 @@ struct MeshIOSceneLayerView
     QMatrix4x4 transform;
     QString label;
     const MeshIOTextureContext *textures = nullptr;
+    // As MeshIOSaveOptions::currentScalarNames, for this layer.
+    std::array<QString, 3> currentScalarNames;
 };
+
+// Where the image file a mesh file names is (meshFilePath, the name as the file states it), or
+// empty when no file can be found. The stated path comes first, as it is or relative to the mesh
+// file's folder. Files moved between machines and tools often name their textures slightly
+// wrong, so when nothing is there it is guessed, in this order:
+// - the stated path's tails, from the longest, under the mesh's folder and its parent: a path
+//   absolute on another machine, or relative to another folder, still ends in the folders that
+//   came along ("C:\work\scan\textures\a.png" finds "textures/a.png" or "../textures/a.png");
+// - the file name in the mesh's folder, its parent, and the immediate subfolders of both (a
+//   missing "texture/" or "../textures/"), ignoring case (a name written on Windows);
+// - then a file there with the same name and another image extension (a .tga converted to .png).
+// guessed, when given, says whether the result is a guess, which the caller should log.
+QString findTextureFile(const QString &meshFilePath, const QString &stated, bool *guessed = nullptr);
 
 // The load option of the formats that declare an up axis (USD, glTF): MeshLab keeps a file's
 // own frame, so a Y-up file is read as it is unless the user asks to turn it Z-up. Not the
@@ -253,6 +286,9 @@ bool requested(const MeshIOLoadContext &context);
 // Turns mesh Z-up, +90 degrees about X, positions and normals, when the file is Y-up and the
 // option asks for it; either way, a Y-up file leaves a log line saying which.
 void apply(VCGMesh &mesh, bool fileIsYUp, MeshIOLoadContext &context);
+// The same for a scene's layers: they keep their coordinates, and the rotation goes in front of
+// every layer matrix.
+void apply(std::vector<MeshIOSceneLayer> &layers, bool fileIsYUp, MeshIOLoadContext &context);
 }
 
 // On save, an asset's sourcePath is the file holding exactly its image (Document::saveMesh
@@ -359,9 +395,17 @@ public:
     }
 
     // Whether the format holds a scene: several layers, each with its matrix and label, which
-    // loadScene reads as layers and saveScene writes from them (docs/design/proposals/
-    // usd_support.md §5). load() and save() still read and write one mesh, the scene flattened.
+    // loadScene reads as layers (docs/design/proposals/usd_support.md §5). load() still reads
+    // one mesh, the scene flattened.
     virtual bool holdsScenes(const QString &filename) const
+    {
+        (void) filename;
+        return false;
+    }
+    // Whether saveScene writes layers as such a scene. Apart from holdsScenes: a format may be
+    // read as layers and not written (FBX, which is import only; glTF, whose writer saves one
+    // mesh).
+    virtual bool savesScenes(const QString &filename) const
     {
         (void) filename;
         return false;

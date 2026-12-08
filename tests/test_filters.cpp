@@ -9,7 +9,9 @@
 #include <QFileInfo>
 #include <QDirIterator>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
+#include <QTimer>
 
 #include <map>
 #include <set>
@@ -24,6 +26,7 @@
 #include "document_internal.h"
 #include <QDir>
 #include "meshfilterpluginmanager.h"
+#include "meshscalars.h"
 #include "selectionscope.h"
 #include "layerdata.h"
 
@@ -34,11 +37,13 @@
 #include <vcg/complex/append.h>
 #include <vcg/complex/algorithms/clean.h>
 #include "clipplane.h"
+#include "environmentmap.h"
 
 #include <vcg/complex/algorithms/create/platonic.h>
 #include <vcg/complex/algorithms/refine.h>
 #include <vcg/complex/algorithms/implicit_smooth.h>
 #include <vcg/complex/algorithms/parametrization/texel_coverage.h>
+#include <vcg/complex/algorithms/parametrization/uv_utils.h>
 #include <vcg/complex/algorithms/update/quality.h>
 #include <vcg/complex/algorithms/update/bounding.h>
 #include <vcg/complex/algorithms/update/normal.h>
@@ -47,6 +52,7 @@
 #include <array>
 #include <memory>
 #include <cmath>
+#include <tuple>
 
 #include "plugins/filter_texture_consolidation/pinholecamera.h"
 
@@ -433,6 +439,10 @@ private slots:
     void filterApplicabilityReflectsDocumentState();
     void basicFiltersRunOnLoadedMesh();
     void planarSectionSurfaceUsesCpuTessellator();
+    void zipperingMergesAlignedScansAndRefinesTheirGeometry();
+    void basReliefCreatesAClosedPlate();
+    void basReliefFitsTheCurrentMeshFromTheCameraEye();
+    void filterCallbacksHandleCancelAtFixedProgress();
     void trimByPlaneCutsAtThePlaneAndKeepsTheScalar();
     void trimPointCloudByPlaneDropsThePointsBehindIt();
     void trimByPlaneOnAMovedLayerReproducesTheViewportClippingPlane();
@@ -498,6 +508,7 @@ private slots:
     void trueFormBooleansAgreeWithVolume();
     void geogramBooleansAgreeWithVolume();
     void geogramAbfBeatsLscmOnAngleDistortion();
+    void geogramAtlasPacksChartsIntoUnitSquare_data();
     void geogramAtlasPacksChartsIntoUnitSquare();
     void geogramSegmentationWritesScalarNotColor();
     void geogramCvtRemeshHitsTargetAndImprovesTriangles();
@@ -527,6 +538,10 @@ private slots:
     void textureSignalProcessingGrowsReactionDiffusion();
     void pointInterpolantContoursAndTransfersAScalar();
     void adaptiveUnsharpMaskAmplifiesItsBand();
+    void cgalPointSetProcessingStage1();
+    void cgalPointSetProcessingStage2();
+    void cgalPointSetProcessingStage3();
+    void openGRAlignsRangeMaps();
     void filtersMakingTexturesAddOneOnEachRun();
     void open3dFeatureMatchingCanUseAllVisibleLayersAsReference();
     void open3dFeatureMatchingCanEstimateItsQualityWithIcp();
@@ -563,6 +578,9 @@ private slots:
     void geodesicQualityFilterDoesNotBakeVertexColors();
     void triOptimizeFiltersRunOnLoadedMesh();
     void smoothFaceScalarAveragesAcrossEdges();
+    void normalizeVertexScalarMapsTheRangeOntoZeroToOne();
+    void normalizeFaceScalarMapsTheRangeOntoZeroToOne();
+    void selectFacesByScalarAcceptsThresholdsPastTheMeshRange();
     void smoothEdgeScalarAveragesAcrossVertices();
     void voronoiSurfaceSamplingRunsOnCube();
     void voronoiSurfaceSamplingCellsCloseAndFaceOutOnSharpCorners();
@@ -616,6 +634,7 @@ private slots:
     void meshBooleanFiltersRunWhenAvailable();
     void ambientOcclusionIsScaleInvariant();
     void ambientOcclusionSupportsPointCloudsAndDirectionalLighting();
+    void ambientOcclusionWeighsRaysByTheEnvironment();
     void randomSeedMakesSamplingReproducible();
     void randomSeedZeroVariesBetweenRuns();
     void randomSeedControlsExpressionRnd();
@@ -659,6 +678,14 @@ private slots:
     void selectAllNoneAndInvertCoverPolylineEdges();
     void screenSelectionTakesEdgesByTheirMidpoint();
     void screenSelectionTouchingTakesWhatTheRegionGrazes();
+    void visibleOnlyTouchingCountsAFaceSeenByACorner();
+    void selectionKeepsPolygonsWhole();
+    void namedScalarsAreKeptSwappedAndUndone();
+    void scalarNameFollowsABooleanOrIsLeftAlone();
+    void scratchScalarIsPutBack();
+    void expressionScalarIsNamedByItsParameter();
+    void expressionsReadScalarsByName();
+    void createdLayersNameTheirScalars();
     void expressionsReadCustomAttributesAsTheirOwnType();
     void documentedExpressionExamplesRun();
     void incrementalSelectionPreservesEdges();
@@ -921,6 +948,247 @@ void FilterTests::filterApplicabilityReflectsDocumentState()
     QVERIFY(hasMeshInfoApplicable);
     QVERIFY(hasNormalizeApplicable);
     QVERIFY(hasDuplicateApplicable);
+}
+
+void FilterTests::zipperingMergesAlignedScansAndRefinesTheirGeometry()
+{
+    Document doc;
+    const QString key = filterKeyForId(doc, QStringLiteral("reconstruct_surface_by_zippering"));
+    if (key.isEmpty())
+        QSKIP("Zippering plugin is disabled.");
+
+    // Two slightly displaced scans of the same curved surface overlap in world space.
+    constexpr int size = 22;
+    constexpr float step = 0.01f;
+    QMatrix4x4 movingTransform;
+    movingTransform.translate(0.107f, 0.002f, 0.0015f);
+    for (int scan = 0; scan < 2; ++scan) {
+        const float dx = scan ? 0.107f : 0.0f;
+        const float dy = scan ? 0.002f : 0.0f;
+        std::array<float, size * size> heights;
+        for (int row = 0; row < size; ++row)
+            for (int column = 0; column < size; ++column)
+                heights[row * size + column] =
+                    0.03f * std::sin(10.0f * (step * column + dx)) *
+                    std::sin(9.0f * (step * row + dy));
+        VCGMesh mesh;
+        vcg::tri::Grid(mesh, size, size, step * (size - 1), step * (size - 1), heights.data());
+        vcg::tri::Clean<VCGMesh>::FlipMesh(mesh);
+        QCOMPARE(doc.addMesh(mesh, QStringLiteral("Scan %1").arg(scan + 1)), scan);
+    }
+    doc.setMeshTransform(1, movingTransform);
+
+    QVariantMap params{{QStringLiteral("sampleSpacing"), double(step)}};
+    const auto clipped = doc.runFilter(key, params);
+    QVERIFY2(clipped.success, qPrintable(clipped.errorMessage));
+    QCOMPARE(clipped.newMeshIndices.size(), 1);
+    const int clippedIndex = clipped.newMeshIndices.front();
+    {
+        VCGMesh &mesh = doc.mesh(clippedIndex).mesh;
+        // A joined mesh has less area to tessellate than the two overlapping patches.
+        QVERIFY(mesh.FN() < doc.mesh(0).mesh.FN() + doc.mesh(1).mesh.FN());
+        QVERIFY(mesh.bbox.max.X() > 0.31f);
+        VCGMeshFFAdjScope topology(mesh);
+        vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
+        QCOMPARE(vcg::tri::Clean<VCGMesh>::CountConnectedComponents(mesh), 1);
+        QCOMPARE(vcg::tri::Clean<VCGMesh>::CountNonManifoldEdgeFF(mesh), 0);
+    }
+
+    doc.setMeshVisible(clippedIndex, false);
+    params.insert(QStringLiteral("consensusGeometry"), true);
+    const auto refined = doc.runFilter(key, params);
+    QVERIFY2(refined.success, qPrintable(refined.errorMessage));
+    QCOMPARE(refined.newMeshIndices.size(), 1);
+    const VCGMesh &before = doc.mesh(clippedIndex).mesh;
+    const VCGMesh &after = doc.mesh(refined.newMeshIndices.front()).mesh;
+    QCOMPARE(after.VN(), before.VN());
+    QCOMPARE(after.FN(), before.FN());
+    for (size_t i = 0; i < before.face.size(); ++i)
+        for (int corner = 0; corner < 3; ++corner)
+            QCOMPARE(vcg::tri::Index(after, after.face[i].cV(corner)),
+                     vcg::tri::Index(before, before.face[i].cV(corner)));
+    float movement = 0.0f;
+    for (size_t i = 0; i < before.vert.size(); ++i)
+        movement = std::max(movement, (after.vert[i].cP() - before.vert[i].cP()).Norm());
+    QVERIFY(movement > 1e-5f);
+    QCOMPARE(doc.meshTransform(1), movingTransform);
+
+    doc.setMeshVisible(refined.newMeshIndices.front(), false);
+    doc.setMeshVisible(1, false);
+    const auto insufficient = doc.runFilter(key, {});
+    QVERIFY(!insufficient.success);
+    QCOMPARE(doc.meshCount(), 4);
+}
+
+void FilterTests::basReliefCreatesAClosedPlate()
+{
+    Document doc;
+    VCGMesh input;
+    float heights[] = {-0.3f, 0.3f, -0.3f, 0.3f};
+    vcg::tri::Grid(input, 2, 2, 1, 1, heights);
+    // A vertex that belongs to no face must not push the relief background away.
+    vcg::tri::Allocator<VCGMesh>::AddVertex(input, vcg::Point3f(0.5f, 0.5f, -10.0f));
+    doc.addMesh(input, QStringLiteral("Tilted plane"));
+
+    ViewTrackball::State state;
+    state.center = QVector3D(0.5f, 0.5f, 0);
+    state.distance = 2.5f;
+    const QString camera = ViewTrackball::cameraStateJson(state, QSize(96, 64));
+    const QVariantMap params = {
+        {QStringLiteral("camera"), camera},
+        {QStringLiteral("resolution"), 48},
+        {QStringLiteral("reliefHeight"), 4.0},
+        {QStringLiteral("backingThickness"), 2.0}
+    };
+
+    for (const QString &method : {QStringLiteral("cignoni"), QStringLiteral("weyrich"),
+                                 QStringLiteral("kerber_range"), QStringLiteral("kerber_gradient")}) {
+        const QString key = filterKeyForId(doc, QStringLiteral("create_bas_relief_") + method);
+        if (key.isEmpty())
+            QSKIP("Bas-relief plugin is disabled.");
+        doc.setCurrentMeshIndex(0);
+        const auto result = doc.runFilter(key, params);
+        QVERIFY2(result.success, qPrintable(result.errorMessage));
+        QCOMPARE(result.newMeshIndices.size(), 1);
+        const VCGMesh &mesh = doc.mesh(result.newMeshIndices.front()).mesh;
+        const float side = mesh.bbox.DimX();
+        QVERIFY(std::abs(mesh.bbox.DimZ() / side - 0.06f) < 1e-5f);
+
+        // A closed consistently wound surface uses every undirected edge twice
+        // in opposite directions, including edges between the rim and backing.
+        std::map<std::pair<int, int>, std::pair<int, int>> edges;
+        for (const auto &face : mesh.face) {
+            for (int j = 0; j < 3; ++j) {
+                const int a = vcg::tri::Index(mesh, face.cV(j));
+                const int b = vcg::tri::Index(mesh, face.cV((j + 1) % 3));
+                auto &edge = edges[std::minmax(a, b)];
+                ++edge.first;
+                edge.second += a < b ? 1 : -1;
+            }
+        }
+        for (const auto &entry : edges) {
+            QCOMPARE(entry.second.first, 2);
+            QCOMPARE(entry.second.second, 0);
+        }
+        if (method == QStringLiteral("cignoni")) {
+            // Perspective depth is affine across the projected planar patch.
+            // These samples lie well inside the plane, away from its silhouette.
+            const int center = 16 * 48 + 24;
+            const float a = mesh.vert[center - 3].cP().Z();
+            const float b = mesh.vert[center].cP().Z();
+            const float c = mesh.vert[center + 3].cP().Z();
+            QVERIFY(c > a);
+            QVERIFY(std::abs(2 * b - a - c) < side * 1e-5f);
+            // The plane's far edge nearly meets the background. With the
+            // viewport's distant far plane even the lowest sample was high.
+            float lowestRaised = mesh.bbox.max.Z();
+            for (int i = 0; i < 48 * 32; ++i) {
+                const float z = mesh.vert[i].cP().Z();
+                if (z > 0)
+                    lowestRaised = std::min(lowestRaised, z);
+            }
+            QVERIFY(lowestRaised < 0.1f * mesh.bbox.max.Z());
+        }
+    }
+
+    // A view whose frustum misses the input must leave the document alone.
+    doc.setCurrentMeshIndex(0);
+    state.center.setX(20);
+    const int count = doc.meshCount();
+    const auto empty = doc.runFilter(filterKeyForId(doc, QStringLiteral("create_bas_relief_cignoni")),
+        {{QStringLiteral("camera"), ViewTrackball::cameraStateJson(state)}});
+    QVERIFY(!empty.success);
+    QVERIFY(empty.errorMessage.contains(QStringLiteral("sees no triangles")));
+    QCOMPARE(doc.meshCount(), count);
+
+    // At a constant camera depth there is no interior height to emboss.
+    // In particular, far-plane roundoff must not turn a flat patch into a step.
+    VCGMesh flat;
+    vcg::tri::Grid(flat, 2, 2, 1, 1);
+    doc.addMesh(flat, QStringLiteral("Fronto-parallel plane"));
+    const auto flatResult = doc.runFilter(
+        filterKeyForId(doc, QStringLiteral("create_bas_relief_cignoni")), params);
+    QVERIFY2(flatResult.success, qPrintable(flatResult.errorMessage));
+    const auto &flatBox = doc.mesh(flatResult.newMeshIndices.front()).mesh.bbox;
+    QVERIFY(std::abs(flatBox.DimZ() / flatBox.DimX() - 0.02f) < 1e-5f);
+}
+
+void FilterTests::basReliefFitsTheCurrentMeshFromTheCameraEye()
+{
+    Document doc;
+    VCGMesh input;
+    float heights[] = {0.0f, 0.25f, 0.0f, 0.25f};
+    vcg::tri::Grid(input, 2, 2, 1, 2, heights);
+    // Neither this isolated point nor another layer belongs to the relief.
+    vcg::tri::Allocator<VCGMesh>::AddVertex(input, vcg::Point3f(50, 0, 0));
+    doc.addMesh(input, QStringLiteral("Other layer"));
+    doc.mesh(0).transform.translate(-50, 0, 0);
+    const int layer = doc.addMesh(input, QStringLiteral("Portrait surface"));
+    doc.mesh(layer).transform.translate(1.5f, 0.0f, 0.0f);
+
+    ViewTrackball::State state;
+    state.center = QVector3D(0.5f, 1.0f, 0.0f);
+    state.distance = 5;
+    QVariantMap params = {
+        {QStringLiteral("camera"), ViewTrackball::cameraStateJson(state, QSize(640, 160))},
+        {QStringLiteral("resolution"), 64}
+    };
+    const QString cignoni = filterKeyForId(doc, QStringLiteral("create_bas_relief_cignoni"));
+    if (cignoni.isEmpty())
+        QSKIP("Bas-relief plugin is disabled.");
+    const auto full = doc.runFilter(cignoni, params);
+    QVERIFY2(full.success, qPrintable(full.errorMessage));
+    const auto &fullBox = doc.mesh(full.newMeshIndices.front()).mesh.bbox;
+    QVERIFY(fullBox.DimX() > 4 * fullBox.DimY());
+
+    params.insert(QStringLiteral("fitToMesh"), true);
+    for (const QString &method : {QStringLiteral("cignoni"), QStringLiteral("weyrich"),
+                                 QStringLiteral("kerber_range"), QStringLiteral("kerber_gradient")}) {
+        doc.setCurrentMeshIndex(layer);
+        const auto result = doc.runFilter(
+            filterKeyForId(doc, QStringLiteral("create_bas_relief_") + method), params);
+        QVERIFY2(result.success, qPrintable(result.errorMessage));
+        const auto &plate = doc.mesh(result.newMeshIndices.front()).mesh;
+        const float aspect = plate.bbox.DimX() / plate.bbox.DimY();
+        QVERIFY(aspect > 0.4f && aspect < 0.6f);
+        QVERIFY(plate.bbox.DimX() < 0.2f * fullBox.DimX());
+        // The fit uses the whole sample budget on the tall side of the plate.
+        const float spacing = plate.vert[1].cP().X() - plate.vert[0].cP().X();
+        QVERIFY(std::abs(plate.bbox.DimY() / spacing - 63.0f) < 1e-3f);
+    }
+
+    doc.setCurrentMeshIndex(layer);
+    state.projection = Projection::Orthographic;
+    params.insert(QStringLiteral("camera"), ViewTrackball::cameraStateJson(state, QSize(640, 160)));
+    const auto ortho = doc.runFilter(cignoni, params);
+    QVERIFY(!ortho.success);
+    QVERIFY(ortho.errorMessage.contains(QStringLiteral("needs a perspective camera")));
+}
+
+void FilterTests::filterCallbacksHandleCancelAtFixedProgress()
+{
+    Document doc;
+    Document *previous = DocumentInternal::g_callbackDocument;
+    DocumentInternal::g_callbackDocument = &doc;
+    const auto restore = qScopeGuard([&] { DocumentInternal::g_callbackDocument = previous; });
+    doc.beginFilterProgress(QStringLiteral("Iterative filter"));
+    const auto finish = qScopeGuard([&] { doc.finishFilterProgress(false, {}); });
+
+    const auto callback = doc.progressCallback();
+    QVERIFY(callback(82, "Solving"));
+    QSignalSpy updates(&doc, &Document::filterProgressUpdated);
+    // Post cancellation after the first event pump. An iterative solver
+    // can keep the same percentage across many subsequent callbacks.
+    QTimer::singleShot(0, &doc, [&] { doc.requestOperationCancel(); });
+    QElapsedTimer timeout;
+    timeout.start();
+    while (!doc.isOperationCancelRequested() && timeout.elapsed() < 2000) {
+        callback(82, "Solving");
+        QTest::qSleep(5);
+    }
+    QVERIFY(doc.isOperationCancelRequested());
+    QVERIFY(!callback(82, "Solving"));
+    QCOMPARE(updates.size(), 0);
 }
 
 void FilterTests::planarSectionSurfaceUsesCpuTessellator()
@@ -4671,8 +4939,18 @@ void FilterTests::geogramAbfBeatsLscmOnAngleDistortion()
 // but that they are packed: inside the unit square, and not piled on top of each other.
 // Total UV area above 1 would prove overlap outright, so it is checked as the cheap
 // necessary condition rather than testing every chart pair.
+void FilterTests::geogramAtlasPacksChartsIntoUnitSquare_data()
+{
+    QTest::addColumn<int>("subdivisions");
+    QTest::newRow("small sphere") << 3;
+    // At 81,920 faces Geogram's initial segmentation can reorder the input for
+    // multithreaded work. UV area alone passes even with UVs on the wrong faces.
+    QTest::newRow("sphere requiring initial segmentation") << 6;
+}
+
 void FilterTests::geogramAtlasPacksChartsIntoUnitSquare()
 {
+    QFETCH(int, subdivisions);
     Document doc;
     const QString atlasKey = filterKeyForId(doc, QStringLiteral("parametrize_by_atlas_geogram"));
     if (atlasKey.isEmpty())
@@ -4680,7 +4958,8 @@ void FilterTests::geogramAtlasPacksChartsIntoUnitSquare()
     const QString sphereKey = filterKeyForId(doc, QStringLiteral("create_sphere"));
     QVERIFY(!sphereKey.isEmpty());
 
-    QVERIFY2(doc.runFilter(sphereKey, {}).success, "create_sphere failed");
+    QVERIFY2(doc.runFilter(sphereKey, {{QStringLiteral("subdiv"), subdivisions}}).success,
+             "create_sphere failed");
     const int meshIndex = doc.currentMeshIndex();
 
     const MeshFilterRunResult result = doc.runFilter(atlasKey, {});
@@ -4688,13 +4967,19 @@ void FilterTests::geogramAtlasPacksChartsIntoUnitSquare()
 
     // The chart count belongs in the log: it is the one number telling the user how
     // badly the surface had to be cut up.
-    QVERIFY2(std::any_of(result.infoMessages.begin(), result.infoMessages.end(),
-                         [](const QString &m) { return m.startsWith(QStringLiteral("Charts: ")); }),
-             qPrintable(QStringLiteral("no chart count reported; got: %1")
-                            .arg(result.infoMessages.join(QStringLiteral(" | ")))));
+    const QString prefix = QStringLiteral("Charts: ");
+    const auto chartMessage = std::find_if(
+        result.infoMessages.begin(), result.infoMessages.end(),
+        [&prefix](const QString &message) { return message.startsWith(prefix); });
+    QVERIFY2(chartMessage != result.infoMessages.end(), qPrintable(result.infoMessages.join(" | ")));
+    const int reportedCharts = chartMessage->mid(prefix.size()).toInt();
+    QVERIFY(reportedCharts > 0);
 
-    const VCGMesh &mesh = doc.mesh(meshIndex).mesh;
+    VCGMesh &mesh = doc.mesh(meshIndex).mesh;
     QVERIFY(vcg::tri::HasPerWedgeTexCoord(mesh));
+    mesh.face.EnableFFAdjacency();
+    std::vector<int> faceCharts;
+    QCOMPARE(vcg::tri::UV_Utils<VCGMesh>::PerWedgeCharts(mesh, faceCharts), reportedCharts);
 
     double uvArea = 0.0;
     int corners = 0;
@@ -7805,6 +8090,670 @@ void FilterTests::adaptiveUnsharpMaskAmplifiesItsBand()
     QVERIFY(byDefault.infoMessages.join(QLatin1Char(' ')).contains(QStringLiteral("Warning: the Feature Size")));
 }
 
+// CGAL Point Set Processing, stage 1 (docs/design/proposals/cgal_point_set_processing.md), on two
+// clouds whose answers are known: the unit sphere sampled at 5000 points with Gaussian noise of
+// 0.01 along the radius, and the cube [-1, 1]³ sampled at 6000 points on its faces.
+// - @pointSpacing resolves to the average distance to six neighbors, and is kept on the layer.
+// - Jet smoothing brings the sphere's points closer to radius 1.
+// - Jet and Voronoi-covariance normals agree with the radial direction, turned to agree with the
+//   radial normals the points carried.
+// - Feature edges are found on the cube's 12 edges and not inside its faces.
+// - WLOP's output is closer to the sphere than the input, and more evenly spaced than a random
+//   subset of the same size.
+// - Bilateral smoothing of the noisy cube brings its points to the faces and keeps the corners.
+void FilterTests::cgalPointSetProcessingStage1()
+{
+    Document probe;
+    const QString jetSmooth = filterKeyForId(probe, QStringLiteral("smooth_point_cloud_by_jet_fitting_cgal"));
+    if (jetSmooth.isEmpty())
+        QSKIP("CGAL plugin is not available in this build.");
+    const QString jetNormals = filterKeyForId(probe, QStringLiteral("compute_point_cloud_normals_by_jet_fitting_cgal"));
+    const QString vcmNormals = filterKeyForId(probe, QStringLiteral("compute_point_cloud_normals_by_voronoi_covariance_cgal"));
+    const QString vcmEdges = filterKeyForId(probe, QStringLiteral("select_point_cloud_feature_edges_by_voronoi_covariance_cgal"));
+    const QString wlop = filterKeyForId(probe, QStringLiteral("sample_point_cloud_by_wlop_cgal"));
+    const QString bilateral = filterKeyForId(probe, QStringLiteral("smooth_point_cloud_by_bilateral_projection_cgal"));
+    namespace M = vcg::tri::io;
+
+    auto noisySphere = [](VCGMesh &m, float noise) {
+        std::mt19937 random(3);
+        std::normal_distribution<float> normal(0.f, 1.f);
+        vcg::tri::Allocator<VCGMesh>::AddVertices(m, 5000);
+        for (VCGVertex &v : m.vert) {
+            vcg::Point3f d(normal(random), normal(random), normal(random));
+            d.Normalize();
+            v.P() = d * (1 + noise * normal(random));
+            v.N() = d;
+        }
+        vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+    };
+    auto noisyCube = [](VCGMesh &m, float noise) {
+        std::mt19937 random(5);
+        std::uniform_real_distribution<float> u(-1.f, 1.f);
+        std::normal_distribution<float> normal(0.f, 1.f);
+        vcg::tri::Allocator<VCGMesh>::AddVertices(m, 6000);
+        for (size_t i = 0; i < m.vert.size(); ++i) {
+            const int axis = int(i % 3), side = (i / 3) % 2 ? 1 : -1;
+            vcg::Point3f p(u(random), u(random), u(random)), n(0, 0, 0);
+            p[axis] = float(side) + noise * normal(random);
+            n[axis] = float(side);
+            m.vert[i].P() = p;
+            m.vert[i].N() = n;
+        }
+        vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+    };
+    auto radiusError = [](const VCGMesh &m) {
+        double sum = 0;
+        int n = 0;
+        for (const VCGVertex &v : m.vert)
+            if (!v.IsD())
+                sum += std::abs(v.cP().Norm() - 1), ++n;
+        return sum / n;
+    };
+    auto radialAngle = [](const VCGMesh &m) { // mean, degrees
+        double sum = 0;
+        for (const VCGVertex &v : m.vert)
+            sum += std::acos(std::clamp(double(v.cN().normalized() * v.cP().normalized()), -1.0, 1.0));
+        return sum / double(m.vert.size()) * 180 / M_PI;
+    };
+    auto add = [](Document &doc, VCGMesh &m) {
+        const int i = doc.addMesh(m, QStringLiteral("cloud"), M::Mask::IOM_VERTNORMAL);
+        doc.setCurrentMeshIndex(i);
+        return i;
+    };
+    auto run = [](Document &doc, const QString &key, const MeshFilterParameterValues &params = {}) {
+        QElapsedTimer t;
+        t.start();
+        const MeshFilterRunResult r = doc.runFilter(key, params);
+        if (!r.success)
+            qWarning("%s", qPrintable(r.errorMessage));
+        qDebug("  %.2f s | %s", t.elapsed() / 1000.0, qPrintable(r.infoMessages.join(QStringLiteral(" | "))));
+        return r;
+    };
+
+    // @pointSpacing: about the spacing of 5000 points on a unit sphere, sqrt(4 pi / 5000) = 0.050 for
+    // a square grid, and cached on the layer.
+    {
+        Document doc;
+        VCGMesh m;
+        noisySphere(m, 0);
+        const int i = add(doc, m);
+        double resolved = 0;
+        for (const auto &info : doc.filterInfos())
+            if (info.descriptor.id == QStringLiteral("compute_point_cloud_normals_by_voronoi_covariance_cgal"))
+                for (const auto &p : info.descriptor.parameters)
+                    if (p.id == QStringLiteral("offsetRadius"))
+                        resolved = p.defaultValue.toDouble() / 5;
+        qDebug("@pointSpacing on 5000 points of the unit sphere: %.4f", resolved);
+        QVERIFY(resolved > 0.03 && resolved < 0.07);
+        QVERIFY(doc.mesh(i).pointSpacingValid);
+        QCOMPARE(doc.mesh(i).pointSpacing, resolved);
+    }
+
+    // Jet smoothing.
+    {
+        Document doc;
+        VCGMesh m;
+        noisySphere(m, 0.01f);
+        const int i = add(doc, m);
+        const double before = radiusError(doc.mesh(i).mesh);
+        QVERIFY(run(doc, jetSmooth).success);
+        const double after = radiusError(doc.mesh(i).mesh);
+        qDebug("jet smoothing: mean distance from the sphere %.5f -> %.5f", before, after);
+        QVERIFY(after < before / 2);
+    }
+
+    // Normals, jet and Voronoi covariance, turned to agree with the radial ones the points had.
+    for (const QString &key : { jetNormals, vcmNormals }) {
+        Document doc;
+        VCGMesh m;
+        noisySphere(m, 0.01f);
+        const int i = add(doc, m);
+        const MeshFilterRunResult r = run(doc, key);
+        QVERIFY(r.success);
+        const double angle = radialAngle(doc.mesh(i).mesh);
+        qDebug("%s: mean angle from the radial direction %.2f degrees", qPrintable(key), angle);
+        QVERIFY(angle < (key == jetNormals ? 10 : 3)); // measured 7.3 and 1.6 with noise a fifth of the spacing
+    }
+
+    // Feature edges of the noise-free cube: a point is near an edge when two coordinates are within
+    // a spacing of ±1.
+    {
+        Document doc;
+        VCGMesh m;
+        noisyCube(m, 0);
+        const int i = add(doc, m);
+        QVERIFY(run(doc, vcmEdges).success);
+        const double spacing = doc.mesh(i).pointSpacing;
+        int nearEdge = 0, nearEdgeSelected = 0, inside = 0, insideSelected = 0;
+        for (const VCGVertex &v : doc.mesh(i).mesh.vert) {
+            int atBorder = 0;
+            for (int a = 0; a < 3; ++a)
+                atBorder += 1 - std::abs(v.cP()[a]) < spacing;
+            const double fromEdges = [&] {
+                double d = 2;
+                for (int a = 0; a < 3; ++a)
+                    if (std::abs(std::abs(v.cP()[a]) - 1) > 1e-6) // the coordinates inside the face
+                        d = std::min(d, double(1 - std::abs(v.cP()[a])));
+                return d;
+            }();
+            if (atBorder >= 2)
+                ++nearEdge, nearEdgeSelected += v.IsS();
+            else if (fromEdges > 4 * spacing)
+                ++inside, insideSelected += v.IsS();
+        }
+        qDebug("feature edges: %d of %d points within a spacing of an edge selected, %d of %d farther than 4 spacings",
+               nearEdgeSelected, nearEdge, insideSelected, inside);
+        QVERIFY(nearEdgeSelected > nearEdge * 8 / 10);
+        QVERIFY(insideSelected < inside / 50);
+    }
+
+    // WLOP: closer to the sphere, and more evenly spaced than a random 5% of the input.
+    {
+        Document doc;
+        VCGMesh m;
+        noisySphere(m, 0.01f);
+        add(doc, m);
+        const double inputError = radiusError(doc.mesh(0).mesh);
+        const MeshFilterRunResult r = run(doc, wlop);
+        QVERIFY(r.success);
+        QCOMPARE(r.newMeshIndices.size(), size_t(1));
+        const VCGMesh &out = doc.mesh(r.newMeshIndices.front()).mesh;
+        auto spacingVariation = [](const std::vector<vcg::Point3f> &pts) { // nearest-neighbor distance, std / mean
+            std::vector<double> d(pts.size(), 1e9);
+            for (size_t a = 0; a < pts.size(); ++a)
+                for (size_t b = 0; b < pts.size(); ++b)
+                    if (a != b)
+                        d[a] = std::min(d[a], double(vcg::Distance(pts[a], pts[b])));
+            double mean = 0, var = 0;
+            for (double x : d) mean += x;
+            mean /= d.size();
+            for (double x : d) var += (x - mean) * (x - mean);
+            return std::sqrt(var / d.size()) / mean;
+        };
+        std::vector<vcg::Point3f> sampled, random;
+        for (const VCGVertex &v : out.vert) sampled.push_back(v.cP());
+        for (size_t k = 0; k < sampled.size(); ++k) random.push_back(doc.mesh(0).mesh.vert[k * 20].cP());
+        const double outError = radiusError(out), vs = spacingVariation(sampled), vr = spacingVariation(random);
+        qDebug("WLOP: %zu points; mean distance from the sphere %.5f (input %.5f); nearest-neighbor spacing varies by %.2f, a random subset by %.2f",
+               sampled.size(), outError, inputError, vs, vr);
+        QVERIFY(sampled.size() > 200 && sampled.size() < 300);
+        QCOMPARE(doc.mesh(r.newMeshIndices.front()).name, QStringLiteral("cloud (wlop)"));
+        QVERIFY(outError < inputError);
+        QVERIFY(vs < vr / 2);
+    }
+
+    // Bilateral smoothing of the noisy cube, from its true normals.
+    {
+        Document doc;
+        VCGMesh m;
+        noisyCube(m, 0.02f);
+        const int i = add(doc, m);
+        auto faceDistance = [](const VCGMesh &mesh) {
+            double sum = 0;
+            for (const VCGVertex &v : mesh.vert) {
+                double d = 1e9;
+                for (int a = 0; a < 3; ++a)
+                    d = std::min(d, std::abs(std::abs(double(v.cP()[a])) - 1));
+                sum += d;
+            }
+            return sum / double(mesh.vert.size());
+        };
+        const double before = faceDistance(doc.mesh(i).mesh);
+        QVERIFY(run(doc, bilateral).success);
+        const double after = faceDistance(doc.mesh(i).mesh);
+        double corner = 0;
+        for (const VCGVertex &v : doc.mesh(i).mesh.vert)
+            corner = std::max(corner, double(std::min({ std::abs(v.cP()[0]), std::abs(v.cP()[1]), std::abs(v.cP()[2]) })));
+        qDebug("bilateral smoothing: mean distance from the faces %.5f -> %.5f; the point nearest a corner is at %.3f",
+               before, after, corner);
+        QVERIFY(after < before / 2);
+        QVERIFY(corner > 0.95);
+    }
+}
+
+// CGAL Point Set Processing, stage 2, on clouds whose answers are known.
+// - Hierarchy clustering keeps a larger share of the cube's points near its edges than on its faces,
+//   and the new layer carries the source's attributes and scalar name.
+// - The grid with three points per cell drops sparse noise scattered through the cube's volume.
+// - Poisson elimination keeps exactly 20%, more evenly spaced than a random 20%.
+// - Outliers scattered around a clean sphere are selected, and almost no sphere point.
+// - Two spheres 3 apart are two clusters, written as the scalar `cluster`.
+// - Refinement doubles the cube's points, the new ones on its faces.
+// - Scanline orientation turns randomly flipped normals of a simulated airborne scan (ground and a
+//   flat roof, scanlines alternating in direction) all to face the scanner.
+void FilterTests::cgalPointSetProcessingStage2()
+{
+    Document probe;
+    auto key = [&](const char *id) { return filterKeyForId(probe, QString::fromLatin1(id)); };
+    if (key("simplify_point_cloud_by_hierarchy_clustering_cgal").isEmpty())
+        QSKIP("CGAL plugin is not available in this build.");
+    namespace M = vcg::tri::io;
+    using Alloc = vcg::tri::Allocator<VCGMesh>;
+    std::mt19937 random(7);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    auto cube = [&](VCGMesh &m, int n) {
+        Alloc::AddVertices(m, size_t(n));
+        for (size_t i = 0; i < m.vert.size(); ++i) {
+            const int axis = int(i % 3), side = (i / 3) % 2 ? 1 : -1;
+            vcg::Point3f p(u(random), u(random), u(random)), nn(0, 0, 0);
+            p[axis] = float(side);
+            nn[axis] = float(side);
+            m.vert[i].P() = p;
+            m.vert[i].N() = nn;
+        }
+    };
+    auto sphere = [&](VCGMesh &m, int n, vcg::Point3f center) {
+        const size_t first = m.vert.size();
+        Alloc::AddVertices(m, size_t(n));
+        for (size_t i = first; i < m.vert.size(); ++i) {
+            vcg::Point3f d(normal(random), normal(random), normal(random));
+            d.Normalize();
+            m.vert[i].P() = center + d;
+            m.vert[i].N() = d;
+        }
+    };
+    auto add = [](Document &doc, VCGMesh &m, int mask = M::Mask::IOM_VERTNORMAL) {
+        vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+        const int i = doc.addMesh(m, QStringLiteral("cloud"), mask);
+        doc.setCurrentMeshIndex(i);
+        return i;
+    };
+    auto run = [](Document &doc, const QString &k, const MeshFilterParameterValues &params = {}) {
+        const MeshFilterRunResult r = doc.runFilter(k, params);
+        if (!r.success)
+            qWarning("%s", qPrintable(r.errorMessage));
+        qDebug("  %s", qPrintable(r.infoMessages.join(QStringLiteral(" | "))));
+        return r;
+    };
+    auto nearEdge = [](const vcg::Point3f &p, double band) {
+        int at = 0;
+        for (int a = 0; a < 3; ++a)
+            at += 1 - std::abs(p[a]) < band;
+        return at >= 2;
+    };
+
+    // Hierarchy clustering: adaptive, and the attributes come along.
+    {
+        Document doc;
+        VCGMesh m;
+        cube(m, 12000);
+        auto tag = Alloc::GetPerVertexAttribute<int>(m, "tag");
+        for (size_t i = 0; i < m.vert.size(); ++i)
+            tag[i] = int(i), m.vert[i].Q() = float(i);
+        const int source = add(doc, m, M::Mask::IOM_VERTNORMAL | M::Mask::IOM_VERTQUALITY);
+        MeshScalars::nameCurrent(doc.mesh(source), MeshScalars::Element::Vertex, QStringLiteral("index"));
+        const MeshFilterRunResult r = run(doc, key("simplify_point_cloud_by_hierarchy_clustering_cgal"));
+        QVERIFY(r.success);
+        const Document::MeshEntry &out = doc.mesh(r.newMeshIndices.front());
+        int inEdge = 0, outEdge = 0, inFace = 0, outFace = 0;
+        for (const VCGVertex &v : doc.mesh(source).mesh.vert)
+            (nearEdge(v.cP(), 0.1) ? inEdge : inFace)++;
+        auto outTag = Alloc::FindPerVertexAttribute<int>(const_cast<VCGMesh &>(out.mesh), "tag");
+        QVERIFY(Alloc::IsValidHandle(out.mesh, outTag));
+        for (const VCGVertex &v : out.mesh.vert) {
+            (nearEdge(v.cP(), 0.1) ? outEdge : outFace)++;
+            QCOMPARE(v.cQ(), float(outTag[v]));                                 // scalar and attribute, same point
+            QVERIFY(doc.mesh(source).mesh.vert[size_t(outTag[v])].cP() == v.cP()); // the input's own point
+        }
+        const double edgeShare = double(outEdge) / inEdge, faceShare = double(outFace) / inFace;
+        qDebug("hierarchy: kept %d of %d points; %.3f of those near the edges, %.3f of those on the faces; layer '%s', scalar '%s'",
+               out.mesh.VN(), doc.mesh(source).mesh.VN(), edgeShare, faceShare, qPrintable(out.name),
+               qPrintable(MeshScalars::currentName(out, MeshScalars::Element::Vertex)));
+        QCOMPARE(out.name, QStringLiteral("cloud (hierarchy simplified)"));
+        QCOMPARE(MeshScalars::currentName(out, MeshScalars::Element::Vertex), QStringLiteral("index"));
+        QVERIFY(edgeShare > 1.3 * faceShare); // measured 0.216 against 0.144
+    }
+
+    // The grid, three points per cell: the cube's faces stay, the noise in its volume goes.
+    {
+        Document doc;
+        VCGMesh m;
+        cube(m, 12000);
+        const size_t surface = m.vert.size();
+        Alloc::AddVertices(m, 300);
+        for (size_t i = surface; i < m.vert.size(); ++i)
+            m.vert[i].P() = vcg::Point3f(u(random), u(random), u(random)) * 0.9f;
+        add(doc, m);
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("minPointsPerCell"), 3);
+        const MeshFilterRunResult r = run(doc, key("simplify_point_cloud_by_grid_cgal"), params);
+        QVERIFY(r.success);
+        int noise = 0;
+        for (const VCGVertex &v : doc.mesh(r.newMeshIndices.front()).mesh.vert)
+            noise += std::max({ std::abs(v.cP()[0]), std::abs(v.cP()[1]), std::abs(v.cP()[2]) }) < 0.95f;
+        qDebug("grid: kept %d points, %d of the 300 noise points", doc.mesh(r.newMeshIndices.front()).mesh.VN(), noise);
+        QVERIFY(noise < 15);
+        QVERIFY(doc.mesh(r.newMeshIndices.front()).mesh.VN() > 1000);
+    }
+
+    // Poisson elimination: the exact count, evenly spread.
+    {
+        Document doc;
+        VCGMesh m;
+        sphere(m, 5000, vcg::Point3f(0, 0, 0));
+        add(doc, m);
+        const MeshFilterRunResult r = run(doc, key("sample_point_cloud_by_poisson_elimination_cgal"));
+        QVERIFY(r.success);
+        const VCGMesh &out = doc.mesh(r.newMeshIndices.front()).mesh;
+        auto variation = [](const std::vector<vcg::Point3f> &pts) {
+            std::vector<double> d(pts.size(), 1e9);
+            for (size_t a = 0; a < pts.size(); ++a)
+                for (size_t b = 0; b < pts.size(); ++b)
+                    if (a != b)
+                        d[a] = std::min(d[a], double(vcg::Distance(pts[a], pts[b])));
+            double mean = 0, var = 0;
+            for (double x : d) mean += x;
+            mean /= d.size();
+            for (double x : d) var += (x - mean) * (x - mean);
+            return std::sqrt(var / d.size()) / mean;
+        };
+        std::vector<vcg::Point3f> kept, every5th;
+        for (const VCGVertex &v : out.vert) kept.push_back(v.cP());
+        for (size_t i = 0; i < 1000; ++i) every5th.push_back(doc.mesh(0).mesh.vert[i * 5].cP());
+        const double vk = variation(kept), vr = variation(every5th);
+        qDebug("poisson elimination: %d points; spacing varies by %.2f, a random fifth by %.2f", out.VN(), vk, vr);
+        QCOMPARE(out.VN(), 1000);
+        QVERIFY(vk < vr / 2);
+    }
+
+    // Outliers around a clean sphere.
+    {
+        Document doc;
+        VCGMesh m;
+        sphere(m, 5000, vcg::Point3f(0, 0, 0));
+        Alloc::AddVertices(m, 50);
+        for (size_t i = 5000; i < m.vert.size(); ++i) {
+            vcg::Point3f d(normal(random), normal(random), normal(random));
+            m.vert[i].P() = d.normalized() * (1.3f + 0.7f * std::abs(u(random)));
+        }
+        const int i = add(doc, m);
+        QVERIFY(run(doc, key("select_point_cloud_outliers_by_neighbor_distance_cgal")).success);
+        int found = 0, wrong = 0;
+        for (size_t k = 0; k < doc.mesh(i).mesh.vert.size(); ++k)
+            (k >= 5000 ? found : wrong) += doc.mesh(i).mesh.vert[k].IsS();
+        qDebug("outliers: %d of 50 selected, and %d of the 5000 sphere points", found, wrong);
+        QVERIFY(found >= 45);
+        QVERIFY(wrong < 25);
+    }
+
+    // Two spheres, two clusters.
+    {
+        Document doc;
+        VCGMesh m;
+        sphere(m, 3000, vcg::Point3f(0, 0, 0));
+        sphere(m, 3000, vcg::Point3f(3, 0, 0));
+        const int i = add(doc, m);
+        const MeshFilterRunResult r = run(doc, key("compute_point_cloud_clusters_cgal"));
+        QVERIFY(r.success);
+        const VCGMesh &c = doc.mesh(i).mesh;
+        bool consistent = c.vert[0].cQ() != c.vert[3000].cQ();
+        for (size_t k = 0; k < c.vert.size(); ++k)
+            consistent = consistent && c.vert[k].cQ() == c.vert[k < 3000 ? 0 : 3000].cQ();
+        qDebug("clusters: %lld; scalar '%s'", r.outputValues.value(QStringLiteral("clusters")).toLongLong(),
+               qPrintable(MeshScalars::currentName(doc.mesh(i), MeshScalars::Element::Vertex)));
+        QCOMPARE(r.outputValues.value(QStringLiteral("clusters")).toLongLong(), 2);
+        QVERIFY(consistent);
+        QCOMPARE(MeshScalars::currentName(doc.mesh(i), MeshScalars::Element::Vertex), QStringLiteral("cluster"));
+    }
+
+    // Refinement: twice the points, the new ones on the cube's faces.
+    {
+        Document doc;
+        VCGMesh m;
+        cube(m, 3000);
+        const int i = add(doc, m);
+        const MeshFilterRunResult r = run(doc, key("refine_point_cloud_near_edges_cgal"));
+        QVERIFY(r.success);
+        const VCGMesh &out = doc.mesh(i).mesh;
+        double off = 0;
+        int nearEdges = 0;
+        for (size_t k = 3000; k < out.vert.size(); ++k) {
+            const vcg::Point3f &p = out.vert[k].cP();
+            off = std::max(off, double(1 - std::max({ std::abs(p[0]), std::abs(p[1]), std::abs(p[2]) })));
+            nearEdges += nearEdge(p, 0.1);
+        }
+        qDebug("refinement: %d points; the new ones at most %.4f from the faces, %d of %d near an edge", out.VN(), off,
+               nearEdges, out.VN() - 3000);
+        QVERIFY(out.VN() >= 5900 && out.VN() <= 6100);
+        QVERIFY(off < 0.02);
+    }
+
+    // Scanline orientation of a simulated airborne scan: the scanner flies along y at height 100,
+    // each scanline sweeps the angle from -30 to 30 degrees and back, the direction flag flipping;
+    // ground at z = 0 and a flat roof at z = 10 over |x| < 10. Normals randomly flipped.
+    {
+        Document doc;
+        VCGMesh m;
+        auto angle = Alloc::GetPerVertexAttribute<float>(m, "scan_angle");
+        auto direction = Alloc::GetPerVertexAttribute<int>(m, "scan_direction");
+        for (int line = 0; line < 60; ++line)
+            for (int k = 0; k < 100; ++k) {
+                const float degrees = (line % 2 ? 30.f - 0.6f * k : -30.f + 0.6f * k);
+                const float x = 100 * std::tan(degrees * float(M_PI) / 180);
+                const float z = std::abs(x) < 10 ? 10.f : 0.f;
+                auto v = Alloc::AddVertex(m, vcg::Point3f(x + 0.1f * normal(random), float(line) * 1.5f, z));
+                v->N() = vcg::Point3f(0, 0, (random() % 2) ? 1.f : -1.f);
+                angle[v] = degrees;
+                direction[v] = line % 2;
+            }
+        const int i = add(doc, m);
+        const MeshFilterRunResult r = run(doc, key("orient_point_cloud_normals_by_scanlines_cgal"));
+        QVERIFY(r.success);
+        int up = 0;
+        for (const VCGVertex &v : doc.mesh(i).mesh.vert)
+            up += v.cN()[2] > 0;
+        qDebug("scanlines: %d of %d normals face the scanner", up, doc.mesh(i).mesh.VN());
+        QCOMPARE(up, doc.mesh(i).mesh.VN());
+    }
+}
+
+// CGAL Point Set Processing, stage 3: a box [-1, 1]³ of 12,000 points with noise of 0.005 along
+// the normals, beside a sphere of radius 0.5 at (3, 0, 0), 2000 points.
+// - Plane detection finds the box's six faces, each face's points under one label, and none on the
+//   sphere; the same seed repeats the labels exactly.
+// - Structuring puts the planar points on the faces, the crease points exactly on the box's edges and
+//   corner points exactly on its corners (7 of the 8: CGAL builds corners from triples of adjacent
+//   planes and missed one; its nearest point is under a spacing away), and keeps the sphere's points.
+void FilterTests::cgalPointSetProcessingStage3()
+{
+    Document probe;
+    const QString planesKey = filterKeyForId(probe, QStringLiteral("compute_point_cloud_planes_by_efficient_ransac_cgal"));
+    const QString structureKey = filterKeyForId(probe, QStringLiteral("sample_point_cloud_by_plane_structuring_cgal"));
+    if (planesKey.isEmpty())
+        QSKIP("CGAL plugin is not available in this build.");
+    using Alloc = vcg::tri::Allocator<VCGMesh>;
+    std::mt19937 random(11);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    VCGMesh m;
+    Alloc::AddVertices(m, 14000);
+    for (size_t i = 0; i < 12000; ++i) {
+        const int axis = int(i % 3), side = (i / 3) % 2 ? 1 : -1;
+        vcg::Point3f p(u(random), u(random), u(random)), n(0, 0, 0);
+        p[axis] = float(side) + 0.005f * normal(random);
+        n[axis] = float(side);
+        m.vert[i].P() = p;
+        m.vert[i].N() = n;
+    }
+    for (size_t i = 12000; i < m.vert.size(); ++i) {
+        vcg::Point3f d(normal(random), normal(random), normal(random));
+        d.Normalize();
+        m.vert[i].P() = vcg::Point3f(3, 0, 0) + d * 0.5f;
+        m.vert[i].N() = d;
+    }
+    vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+    auto faceOf = [](const vcg::Point3f &p) { // 0..5, the face a box point was drawn on
+        int axis = 0;
+        for (int a = 1; a < 3; ++a)
+            if (std::abs(p[a]) > std::abs(p[axis])) axis = a;
+        return axis * 2 + (p[axis] > 0);
+    };
+
+    std::vector<float> first;
+    for (int run = 0; run < 2; ++run) {
+        Document doc;
+        const int i = doc.addMesh(m, QStringLiteral("box"), vcg::tri::io::Mask::IOM_VERTNORMAL);
+        doc.setCurrentMeshIndex(i);
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("randomSeed"), 3);
+        const MeshFilterRunResult r = doc.runFilter(planesKey, params);
+        QVERIFY2(r.success, qPrintable(r.errorMessage));
+        const VCGMesh &out = doc.mesh(i).mesh;
+        std::vector<float> labels;
+        for (const VCGVertex &v : out.vert)
+            labels.push_back(v.cQ());
+        if (run == 1) {
+            QVERIFY2(labels == first, "The same seed gave different planes.");
+            break;
+        }
+        first = labels;
+        // Each face's majority label, and how many of its points carry it.
+        std::map<std::pair<int, int>, int> votes;
+        int onSphere = 0;
+        for (size_t k = 0; k < out.vert.size(); ++k) {
+            if (k < 12000)
+                votes[{ faceOf(out.vert[k].cP()), int(labels[k]) }]++;
+            else
+                onSphere += labels[k] >= 0;
+        }
+        std::set<int> majority;
+        int agreeing = 0;
+        for (int f = 0; f < 6; ++f) {
+            int best = -2, count = 0;
+            for (const auto &[key, n] : votes)
+                if (key.first == f && n > count && key.second >= 0)
+                    best = key.second, count = n;
+            majority.insert(best);
+            agreeing += count;
+        }
+        qDebug("planes: %lld found; the faces' points under their face's label: %d of 12000; sphere points on a plane: %d of 2000 | %s",
+               r.outputValues.value(QStringLiteral("planes")).toLongLong(), agreeing, onSphere,
+               qPrintable(r.infoMessages.join(QStringLiteral(" | "))));
+        QCOMPARE(r.outputValues.value(QStringLiteral("planes")).toLongLong(), 6);
+        QCOMPARE(int(majority.size()), 6);
+        QVERIFY(agreeing > 11400);
+        QVERIFY(onSphere < 100);
+
+        const MeshFilterRunResult s2 = doc.runFilter(structureKey, {});
+        QVERIFY2(s2.success, qPrintable(s2.errorMessage));
+        const VCGMesh &st = doc.mesh(s2.newMeshIndices.front()).mesh;
+        double off = 0;
+        int boxPoints = 0, spherePoints = 0;
+        std::array<double, 8> corner;
+        corner.fill(1e9);
+        for (const VCGVertex &v : st.vert) {
+            const vcg::Point3f &p = v.cP();
+            if (p[0] > 2) {
+                ++spherePoints;
+                continue;
+            }
+            ++boxPoints;
+            off = std::max(off, double(1 - std::max({ std::abs(p[0]), std::abs(p[1]), std::abs(p[2]) })));
+            for (int c = 0; c < 8; ++c)
+                corner[size_t(c)] = std::min(corner[size_t(c)], double(vcg::Distance(p, vcg::Point3f(c & 1 ? 1 : -1, c & 2 ? 1 : -1, c & 4 ? 1 : -1))));
+        }
+        const double farthestCorner = *std::max_element(corner.begin(), corner.end());
+        int onCrease = 0, onCorner = 0;
+        for (const VCGVertex &v : st.vert) {
+            int at = 0;
+            for (int c = 0; c < 3; ++c)
+                at += std::abs(std::abs(v.cP()[c]) - 1) < 1e-3;
+            onCrease += at == 2, onCorner += at == 3;
+        }
+
+        qDebug("structuring: %d points on the box, %d on the sphere; the box's at most %.4f inside its faces; %d exactly on its "
+               "edges, %d exactly on its corners, every corner within %.4f (spacing %.4f) | %s",
+               boxPoints, spherePoints, off, onCrease, onCorner, farthestCorner, doc.mesh(i).pointSpacing,
+               qPrintable(s2.infoMessages.join(QStringLiteral(" | "))));
+        QVERIFY(off < 0.002);
+        QCOMPARE(spherePoints, 2000);                                 // the points on no plane are kept
+        QVERIFY(onCrease > 300);                                      // 12 edges of length 2, sampled at twice the spacing
+        QVERIFY(onCorner >= 7);                                       // measured 7: CGAL missed one corner of eight
+        QVERIFY(farthestCorner < doc.mesh(i).pointSpacing);
+    }
+}
+
+// OpenGR's Super4PCS, 4PCS and 3PCS on real scans, with no initial guess: faccia000, at its known fine
+// pose from two_finely_aligned.mlp, is thrown off by 60 degrees about a tilted axis and half its
+// diagonal, then aligned to faccia045. The pose found is compared with the fine one by the RMS
+// distance of where each puts the scan's bounding-box corners (posePointError): a coarse alignment
+// for ICP to refine, which from 12% of the diagonal converges (open3dIcpReachesTheKnownFineAlignment).
+// The set form does the same with one layer in each set, and a canceled run moves nothing. Measured with the defaults (1000 samples,
+// overlap 0.5, accuracy twice the point spacing, 0.43% of the diagonal): Super4PCS 2.2% of the
+// diagonal in 2.9 s, 4PCS 4.1% in 5.2 s; over seeds 1 to 5 Super4PCS landed within 2 to 4% and 3PCS
+// within 1.5 to 4.6% in 3 to 5 s. At 200 samples, OpenGR's default, every run failed (5% to 87%).
+void FilterTests::openGRAlignsRangeMaps()
+{
+    Document probe;
+    const QString layerKey = filterKeyForId(probe, QStringLiteral("align_layer_to_reference_by_congruent_point_sets_opengr"));
+    const QString setsKey = filterKeyForId(probe, QStringLiteral("align_sets_by_congruent_point_sets_opengr"));
+    if (layerKey.isEmpty())
+        QSKIP("OpenGR filter plugin is not available in this build.");
+    MESHLAB2_REQUIRE_DATASET(finePath, "rangemaps/two_finely_aligned.mlp");
+
+    for (const char *how : { "super4pcs", "4pcs", "3pcs", "sets" }) {
+        Document doc;
+        QCOMPARE(doc.loadMeshLabProject(finePath), 0);
+        int moving = -1, reference = -1;
+        for (int i = 0; i < doc.meshCount(); ++i)
+            (doc.mesh(i).name == QStringLiteral("faccia000.ply") ? moving : reference) = i;
+        QVERIFY(moving >= 0 && reference >= 0);
+        const QMatrix4x4 fine = doc.mesh(moving).transform;
+        const VCGMesh &scan = doc.mesh(moving).mesh;
+        const float diagonal = scan.bbox.Diag();
+        QMatrix4x4 off;
+        const QVector3D center = fine.map(QVector3D(scan.bbox.Center()[0], scan.bbox.Center()[1], scan.bbox.Center()[2]));
+        off.translate(center + QVector3D(0.5f * diagonal, 0, 0));
+        off.rotate(60.f, QVector3D(1, 1, 0).normalized());
+        off.translate(-center);
+        doc.setMeshTransform(moving, off * fine);
+        const float before = posePointError(scan, doc.mesh(moving).transform, fine);
+
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("randomSeed"), 5);
+        MeshFilterRunResult r;
+        if (QLatin1String(how) == QLatin1String("sets")) {
+            doc.addVisibilitySet(QStringLiteral("moving"), { doc.mesh(moving).meshId });
+            doc.addVisibilitySet(QStringLiteral("reference"), { doc.mesh(reference).meshId });
+            params.insert(QStringLiteral("movingSet"), QStringLiteral("moving"));
+            params.insert(QStringLiteral("referenceSet"), QStringLiteral("reference"));
+            r = doc.runFilter(setsKey, params);
+        } else {
+            doc.setCurrentMeshIndex(moving);
+            params.insert(QStringLiteral("referenceMesh"), reference);
+            params.insert(QStringLiteral("method"), QLatin1String(how));
+            r = doc.runFilter(layerKey, params);
+        }
+        QVERIFY2(r.success, qPrintable(r.errorMessage));
+        const float after = posePointError(scan, doc.mesh(moving).transform, fine);
+        qDebug("%s: pose error %.1f -> %.1f (%.2f%% of the diagonal %.1f); score %.3f in %.1f s | %s", how, before, after,
+               100 * after / diagonal, diagonal, r.outputValues.value(QStringLiteral("score")).toDouble(),
+               r.outputValues.value(QStringLiteral("seconds")).toDouble(), qPrintable(r.infoMessages.join(QStringLiteral(" | "))));
+        QVERIFY(after < 0.06f * diagonal);
+    }
+
+    // The search reports its progress after every base, and a cancel there stops it with the
+    // layers where they were.
+    Document doc;
+    QCOMPARE(doc.loadMeshLabProject(finePath), 0);
+    doc.setCurrentMeshIndex(doc.mesh(0).name == QStringLiteral("faccia000.ply") ? 0 : 1);
+    const QMatrix4x4 pose = doc.mesh(doc.currentMeshIndex()).transform;
+    int updates = 0;
+    QObject::connect(&doc, &Document::filterProgressUpdated, &doc, [&](int percent, const QString &) {
+        if (percent > 0 && ++updates == 1)
+            doc.requestOperationCancel();
+    });
+    MeshFilterParameterValues params;
+    params.insert(QStringLiteral("referenceMesh"), 1 - doc.currentMeshIndex());
+    params.insert(QStringLiteral("randomSeed"), 5);
+    const MeshFilterRunResult r = doc.runFilter(layerKey, params);
+    QVERIFY(updates > 0);
+    QVERIFY(!r.success);
+    QVERIFY2(r.errorMessage.contains(QStringLiteral("canceled")), qPrintable(r.errorMessage));
+    QCOMPARE(doc.mesh(doc.currentMeshIndex()).transform, pose);
+}
+
 // A layout whose vertices sit on the texel grid puts edges exactly through texel centers and along the
 // lines between them. TSP's jitter moved only the vertices on a line of texel centers, and such a grid
 // crashed it at some sizes (384, 500, 512) and made it fail to factor at others (128), by rounding.
@@ -8550,13 +9499,15 @@ void FilterTests::trueFormCurveFamilyProducesPolylines()
         QVERIFY2(doc.runFilter(sphereKey, {}).success, "create_sphere failed");
         const int sphere = doc.currentMeshIndex();
 
-        // Without a scalar field the filter must explain itself rather than fail blankly.
+        // Without a scalar field the filter must explain itself rather than fail blankly: the
+        // requirement it declares says what is missing.
         MeshFilterParameterValues iso;
         doc.setCurrentMeshIndex(sphere);
         iso.insert(QStringLiteral("contourCount"), 5);
         const MeshFilterRunResult constantField = doc.runFilter(isoKey, iso);
-        if (!constantField.success)
-            QVERIFY(constantField.errorMessage.contains(QStringLiteral("constant")));
+        QVERIFY(!constantField.success);
+        QVERIFY2(constantField.errorMessage.contains(QStringLiteral("vertex scalars")),
+                 qPrintable(constantField.errorMessage));
     }
 }
 
@@ -9206,11 +10157,12 @@ void FilterTests::trueFormRepairAndIsobands()
         const vcg::Point3f centre = d.mesh(s).mesh.bbox.Center();
         for (VCGVertex &v : d.mesh(s).mesh.vert)
             v.Q() = v.cP().Y() - centre.Y();
+        d.mesh(s).ioMask |= vcg::tri::io::Mask::IOM_VERTQUALITY;
         const vcg::Box3f before = d.mesh(s).mesh.bbox;
         const int beforeF = d.mesh(s).mesh.FN();
 
         MeshFilterParameterValues p;
-        doc.setCurrentMeshIndex(s);
+        d.setCurrentMeshIndex(s);
         p.insert(QStringLiteral("contourCount"), 4);
         const MeshFilterRunResult r = d.runFilter(cutKey, p);
         QVERIFY2(r.success, qPrintable(r.errorMessage));
@@ -10026,7 +10978,9 @@ void FilterTests::triOptimizeFiltersRunOnLoadedMesh()
         const MeshFilterRunResult result = doc.runFilter(curvatureKey, {});
         QVERIFY2(result.success, qPrintable(result.errorMessage));
         QVERIFY(result.documentModified);
-        QVERIFY((doc.mesh(0).ioMask & vcg::tri::io::Mask::IOM_VERTQUALITY) != 0);
+        // The flip computes curvature into vertex quality as working storage (scalarOutputs
+        // "@scratch"): the mesh had no vertex scalar, and the run leaves it without one.
+        QVERIFY((doc.mesh(0).ioMask & vcg::tri::io::Mask::IOM_VERTQUALITY) == 0);
     }
 
     {
@@ -10040,6 +10994,111 @@ void FilterTests::triOptimizeFiltersRunOnLoadedMesh()
 // One face holds 1, the rest 0. A step gives each face the mean of itself and its edge
 // neighbours: the spike drops to 1/4 and its three neighbours rise to 1/4. With a selection,
 // only the selected face changes.
+// 101 vertices holding 0..100 and one outlier at 1000. Without a crop the outlier becomes 1 and
+// everything else is squeezed below 0.1; a 1% crop clamps it to the 99th percentile first, so
+// the value 50 lands near the middle.
+void FilterTests::normalizeVertexScalarMapsTheRangeOntoZeroToOne()
+{
+    for (const double perc : { 0.0, 1.0 }) {
+        Document doc;
+        VCGMesh line;
+        vcg::tri::Allocator<VCGMesh>::AddVertices(line, 102);
+        for (int i = 0; i < 101; ++i) {
+            line.vert[i].P() = vcg::Point3f(float(i), 0.0f, 0.0f);
+            line.vert[i].Q() = float(i);
+        }
+        line.vert[101].Q() = 1000.0f;
+        QCOMPARE(doc.addMesh(line, QStringLiteral("Line"),
+                             vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_VERTQUALITY),
+                 0);
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("perc"), perc);
+        const MeshFilterRunResult result =
+            doc.runFilter(filterKeyForId(doc, QStringLiteral("normalize_vertex_scalar")), params);
+        QVERIFY2(result.success, qPrintable(result.errorMessage));
+
+        const VCGMesh &m = doc.mesh(0).mesh;
+        QCOMPARE(m.vert[0].cQ(), 0.0f);
+        QCOMPARE(m.vert[101].cQ(), 1.0f);
+        if (perc == 0.0) {
+            QVERIFY(std::abs(m.vert[50].cQ() - 0.05f) < 1e-6f);
+        } else {
+            QVERIFY2(std::abs(m.vert[50].cQ() - 0.5f) < 0.03f, qPrintable(QString::number(m.vert[50].cQ())));
+            QCOMPARE(m.vert[100].cQ(), 1.0f);
+        }
+        for (int i = 1; i < 101; ++i)
+            QVERIFY(m.vert[i].cQ() >= m.vert[i - 1].cQ());
+    }
+
+    // A scalar that is the same everywhere has no range: refused, values untouched
+    Document doc;
+    VCGMesh flat;
+    vcg::tri::Allocator<VCGMesh>::AddVertices(flat, 3);
+    for (auto &v : flat.vert)
+        v.Q() = 2.0f;
+    QCOMPARE(doc.addMesh(flat, QStringLiteral("Flat"),
+                         vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_VERTQUALITY),
+             0);
+    const MeshFilterRunResult refused =
+        doc.runFilter(filterKeyForId(doc, QStringLiteral("normalize_vertex_scalar")), {});
+    QVERIFY(!refused.success);
+    QVERIFY(refused.errorMessage.contains(QStringLiteral("same scalar")));
+    QCOMPARE(doc.mesh(0).mesh.vert[0].cQ(), 2.0f);
+}
+
+// The cube's six faces holding -5, -2, 1, 4, 7, 10 end at 0, 0.2, 0.4, 0.6, 0.8, 1; undo puts
+// them back.
+void FilterTests::normalizeFaceScalarMapsTheRangeOntoZeroToOne()
+{
+    Document doc;
+    VCGMesh cube;
+    makeCubeMesh(cube, 0.0f, 0.0f, 0.0f);
+    for (size_t i = 0; i < cube.face.size(); ++i)
+        cube.face[i].Q() = 3.0f * float(i / 2) - 5.0f;
+    QCOMPARE(doc.addMesh(cube, QStringLiteral("Cube"),
+                         vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_FACEQUALITY),
+             0);
+    const MeshFilterRunResult result =
+        doc.runFilter(filterKeyForId(doc, QStringLiteral("normalize_face_scalar")), {});
+    QVERIFY2(result.success, qPrintable(result.errorMessage));
+    const VCGMesh &m = doc.mesh(0).mesh;
+    for (size_t i = 0; i < m.face.size(); ++i)
+        QVERIFY2(std::abs(m.face[i].cQ() - 0.2f * float(i / 2)) < 1e-6f,
+                 qPrintable(QStringLiteral("face %1: %2").arg(i).arg(m.face[i].cQ())));
+    doc.undo();
+    QCOMPARE(doc.mesh(0).mesh.face[0].cQ(), -5.0f);
+}
+
+// The scalar range read off the mesh only sizes the editor: a threshold past it is the common
+// "select every bad face below t" request, and a script must run on meshes whose ranges
+// differ. Faces hold 0.69..0.85; [0, 0.75] selects those below 0.75, [-1, 10] all of them.
+void FilterTests::selectFacesByScalarAcceptsThresholdsPastTheMeshRange()
+{
+    Document doc;
+    VCGMesh cube;
+    makeCubeMesh(cube, 0.0f, 0.0f, 0.0f);
+    for (size_t i = 0; i < cube.face.size(); ++i)
+        cube.face[i].Q() = 0.6907114f + 0.0312347f * float(i);
+    QCOMPARE(doc.addMesh(cube, QStringLiteral("Cube"),
+                         vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_FACEQUALITY),
+             0);
+    const QString key = filterKeyForId(doc, QStringLiteral("select_faces_by_scalar"));
+    int below = 0;
+    for (const auto &f : cube.face)
+        below += f.cQ() <= 0.75f ? 1 : 0;
+    QVERIFY(below > 0 && below < int(cube.face.size()));
+
+    for (const auto &[lo, hi, expected] : { std::tuple { 0.0, 0.75, below },
+                                            std::tuple { -1.0, 10.0, int(cube.face.size()) } }) {
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("minQ"), lo);
+        params.insert(QStringLiteral("maxQ"), hi);
+        const MeshFilterRunResult result = doc.runFilter(key, params);
+        QVERIFY2(result.success, qPrintable(result.errorMessage));
+        QCOMPARE(int(vcg::tri::UpdateSelection<VCGMesh>::FaceCount(doc.mesh(0).mesh)), expected);
+    }
+}
+
 void FilterTests::smoothFaceScalarAveragesAcrossEdges()
 {
     for (int selectedOnly = 0; selectedOnly < 2; ++selectedOnly) {
@@ -13684,16 +14743,17 @@ void FilterTests::ambientOcclusionSupportsPointCloudsAndDirectionalLighting()
     params.insert(QStringLiteral("occluder_mesh"), 0);
     params.insert(QStringLiteral("normal_source"), QStringLiteral("point_normals"));
     params.insert(QStringLiteral("rays"), 64);
-    params.insert(QStringLiteral("directional_bias"), 1.0);
+    params.insert(QStringLiteral("lighting"), QStringLiteral("cone"));
+    params.insert(QStringLiteral("cone_weight"), 1.0);
     params.insert(QStringLiteral("cone_half_angle"), 5.0);
     params.insert(QStringLiteral("cone_direction"), QVector3D(0.0f, 0.0f, 1.0f));
     MeshFilterRunResult result = doc.runFilter(aoKey, params);
     QVERIFY2(result.success, qPrintable(result.errorMessage));
     QCOMPARE(doc.mesh(1).mesh.face.size(), size_t(0));
     QCOMPARE(doc.mesh(1).mesh.vert[0].Q(), 0.0f);
-    QVERIFY(doc.mesh(1).mesh.vert[1].Q() > 1.0f);
-    // The value is also shaded as gray, from black (occluded) to white (most exposed),
-    // and the view is asked to show it.
+    QCOMPARE(doc.mesh(1).mesh.vert[1].Q(), 1.0f);
+    // The value is the share of the light that gets through, 0 to 1, also shaded as gray from
+    // black (fully occluded) to white (fully open), and the view is asked to show it.
     QVERIFY(doc.mesh(1).ioMask & vcg::tri::io::Mask::IOM_VERTCOLOR);
     QCOMPARE(int(doc.mesh(1).mesh.vert[0].C()[0]), 0);
     QCOMPARE(int(doc.mesh(1).mesh.vert[1].C()[0]), 255);
@@ -13716,14 +14776,117 @@ void FilterTests::ambientOcclusionSupportsPointCloudsAndDirectionalLighting()
     result = doc.runFilter(aoKey, params);
     QVERIFY2(result.success, qPrintable(result.errorMessage));
     QCOMPARE(doc.mesh(1).mesh.vert[0].Q(), 0.0f);
-    QVERIFY(doc.mesh(1).mesh.vert[1].Q() > 1.0f);
+    QCOMPARE(doc.mesh(1).mesh.vert[1].Q(), 1.0f);
 
+    // Uniform over the whole sphere: the point above the cube sees it below, so part of the
+    // sphere is blocked, the larger part open
     params.insert(QStringLiteral("normal_source"), QStringLiteral("no_normal_spherical"));
-    params.insert(QStringLiteral("directional_bias"), 0.0);
+    params.insert(QStringLiteral("lighting"), QStringLiteral("uniform"));
     result = doc.runFilter(aoKey, params);
     QVERIFY2(result.success, qPrintable(result.errorMessage));
     QCOMPARE(doc.mesh(1).mesh.vert[0].Q(), 0.0f);
-    QVERIFY(doc.mesh(1).mesh.vert[1].Q() > 1.0f);
+    QVERIFY(doc.mesh(1).mesh.vert[1].Q() > 0.5f && doc.mesh(1).mesh.vert[1].Q() < 1.0f);
+}
+
+// A wall x = 0.5 to the +X side, or the -X side, of a point facing up, under a map that sends
+// red light from the +X half of the sphere only. Uniform lighting sees the same half-blocked
+// sky either way; weighed by the map, the wall on the +X side takes all the light and the
+// one on the -X side none, and the light that reaches the point is red.
+void FilterTests::ambientOcclusionWeighsRaysByTheEnvironment()
+{
+    Document probe;
+    const QString aoKey = filterKeyForId(probe, QStringLiteral("compute_point_cloud_ambient_occlusion"));
+    if (aoKey.isEmpty())
+        QSKIP("Embree plugin is not available in this build.");
+
+    QTemporaryDir assets;
+    QVERIFY(assets.isValid());
+    QVERIFY(QDir(assets.path()).mkpath(QStringLiteral("environments")));
+    // Flat Radiance file: each pixel's direction by the equirectangular convention of
+    // environmentmap.h, radiance (1, 0, 0) where x > 0 and 0 elsewhere
+    {
+        const int w = 128, h = 64;
+        QFile f(QDir(assets.path()).filePath(QStringLiteral("environments/red_east.hdr")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        QByteArray bytes = QByteArrayLiteral("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 64 +X 128\n");
+        for (int j = 0; j < h; ++j) {
+            for (int i = 0; i < w; ++i) {
+                const float phi = 2.0f * float(M_PI) * ((float(i) + 0.5f) / float(w) - 0.5f);
+                const bool east = std::sin(phi) > 0.0f;
+                bytes.append(char(east ? 128 : 0)).append(char(0)).append(char(0)).append(char(east ? 129 : 0));
+            }
+        }
+        f.write(bytes);
+    }
+    qputenv("MESHLAB2_ASSET_DIR", assets.path().toUtf8());
+    EnvironmentRegistry::instance().reload();
+    const auto restore = qScopeGuard([] {
+        qunsetenv("MESHLAB2_ASSET_DIR");
+        EnvironmentRegistry::instance().reload();
+    });
+
+    const auto run = [&](float wallX, const QString &lighting, float &value, vcg::Color4b &color,
+                         const QVector3D &orientation = QVector3D()) {
+        Document doc;
+        VCGMesh wall;
+        vcg::tri::Allocator<VCGMesh>::AddVertices(wall, 4);
+        wall.vert[0].P() = vcg::Point3f(wallX, -50.0f, -50.0f);
+        wall.vert[1].P() = vcg::Point3f(wallX, 50.0f, -50.0f);
+        wall.vert[2].P() = vcg::Point3f(wallX, 50.0f, 50.0f);
+        wall.vert[3].P() = vcg::Point3f(wallX, -50.0f, 50.0f);
+        vcg::tri::Allocator<VCGMesh>::AddFace(wall, &wall.vert[0], &wall.vert[1], &wall.vert[2]);
+        vcg::tri::Allocator<VCGMesh>::AddFace(wall, &wall.vert[0], &wall.vert[2], &wall.vert[3]);
+        vcg::tri::UpdateNormal<VCGMesh>::PerFaceNormalized(wall);
+        if (doc.addMesh(wall, QStringLiteral("Wall"),
+                        vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_FACENORMAL) != 0)
+            return false;
+        VCGMesh point;
+        vcg::tri::Allocator<VCGMesh>::AddVertices(point, 1);
+        point.vert[0].N() = vcg::Point3f(0.0f, 1.0f, 0.0f);
+        if (doc.addMesh(point, QStringLiteral("Point"),
+                        vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_VERTNORMAL) != 1)
+            return false;
+        doc.setCurrentMeshIndex(1);
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("occluder_mesh"), 0);
+        params.insert(QStringLiteral("normal_source"), QStringLiteral("point_normals"));
+        params.insert(QStringLiteral("rays"), 256);
+        params.insert(QStringLiteral("lighting"), lighting);
+        params.insert(QStringLiteral("environment"), QStringLiteral("red_east"));
+        params.insert(QStringLiteral("environment_orientation"), orientation);
+        const MeshFilterRunResult result = doc.runFilter(aoKey, params);
+        if (!result.success) {
+            qWarning("%s", qPrintable(result.errorMessage));
+            return false;
+        }
+        value = doc.mesh(1).mesh.vert[0].Q();
+        color = doc.mesh(1).mesh.vert[0].C();
+        return true;
+    };
+
+    float east = -1, west = -1, uniformEast = -1, uniformWest = -1;
+    vcg::Color4b eastColor, westColor, c;
+    QVERIFY(run(0.5f, QStringLiteral("environment"), east, eastColor));
+    QVERIFY(run(-0.5f, QStringLiteral("environment"), west, westColor));
+    QVERIFY(run(0.5f, QStringLiteral("uniform"), uniformEast, c));
+    QVERIFY(run(-0.5f, QStringLiteral("uniform"), uniformWest, c));
+    QVERIFY2(east < 0.05f, qPrintable(QString::number(east)));
+    QVERIFY2(west > 0.95f, qPrintable(QString::number(west)));
+    QVERIFY(std::abs(uniformEast - uniformWest) < 0.05f);
+    QVERIFY(uniformEast > 0.4f && uniformEast < 0.6f);
+    // The light that gets through, as a color: red, and none where the wall takes it
+    QVERIFY2(westColor[0] > 100 && westColor[1] == 0 && westColor[2] == 0,
+             qPrintable(QStringLiteral("%1 %2 %3").arg(westColor[0]).arg(westColor[1]).arg(westColor[2])));
+    // 2.6% of the light gets past the wall, which the display curve lifts to about 24 of 255
+    QVERIFY2(eastColor[0] < westColor[0] / 4, qPrintable(QStringLiteral("east %1 (ratio %2), west %3 (ratio %4)").arg(eastColor[0]).arg(east).arg(westColor[0]).arg(west)));
+
+    // A half turn about the view axis Z, which no turn about the up axis alone gives: the
+    // red half now lies to the west, so the wall there is the one that shades the point.
+    float turnedEast = -1, turnedWest = -1;
+    QVERIFY(run(0.5f, QStringLiteral("environment"), turnedEast, c, QVector3D(0.0f, 0.0f, 180.0f)));
+    QVERIFY(run(-0.5f, QStringLiteral("environment"), turnedWest, c, QVector3D(0.0f, 0.0f, 180.0f)));
+    QVERIFY2(turnedEast > 0.95f, qPrintable(QString::number(turnedEast)));
+    QVERIFY2(turnedWest < 0.05f, qPrintable(QString::number(turnedWest)));
 }
 
 namespace {
@@ -13864,8 +15027,6 @@ void FilterTests::randomizedFiltersDeclareARandomSeed()
         QStringLiteral("compute_face_scalar_by_expression"),
         QStringLiteral("parametrize_per_vertex_by_expression"),
         QStringLiteral("parametrize_per_wedge_by_expression"),
-        QStringLiteral("define_custom_vertex_scalar_attribute"),
-        QStringLiteral("define_custom_face_scalar_attribute"),
         QStringLiteral("define_custom_vertex_point_attribute"),
         QStringLiteral("define_custom_face_point_attribute"),
         QStringLiteral("create_isosurface_from_expression"),
@@ -15984,10 +17145,10 @@ void FilterTests::documentedExpressionExamplesRun()
             QVERIFY(f.cC()[1] == (f.IsS() ? 255 : 0));
     }
 
-    // --- a custom attribute carried into a later expression -------------------------
+    // --- a scalar carried into a later expression by its name ------------------------
     {
         Rig r; QVERIFY(r.sphere());
-        QVERIFY(r.run("define_custom_vertex_scalar_attribute", {{"name", "height"}, {"expr", "z-zmin"}}).success);
+        QVERIFY(r.run("compute_vertex_scalar_by_expression", {{"q", "z-zmin"}, {"name", "height"}}).success);
         const auto res = r.run("compute_vertex_color_by_expression", {
             {"r", "255*height/zdim"}, {"g", "0"}, {"b", "0"}, {"a", "255"}});
         QVERIFY2(res.success, qPrintable(res.errorMessage));
@@ -16161,12 +17322,12 @@ void FilterTests::documentedExpressionExamplesRun()
             QVERIFY(std::abs(v.cQ() - (v.cP().X() + 2 * v.cP().Y() + 3 * v.cP().Z())) < 1e-4f);
     }
 
-    // --- custom attributes: names, the vertex/face boundary, and shadowing ----------
+    // --- scalar names, the vertex/face boundary, and shadowing ----------------------
     {
         Rig r; QVERIFY(r.sphere());
-        QVERIFY(!r.run("define_custom_vertex_scalar_attribute", {{"name", "q"}, {"expr", "x"}}).success);
-        QVERIFY(!r.run("define_custom_vertex_scalar_attribute", {{"name", "1abc"}, {"expr", "x"}}).success);
-        QVERIFY(r.run("define_custom_vertex_scalar_attribute", {{"name", "hh"}, {"expr", "z"}}).success);
+        QVERIFY(!r.run("compute_vertex_scalar_by_expression", {{"q", "x"}, {"name", "q"}}).success);
+        QVERIFY(!r.run("compute_vertex_scalar_by_expression", {{"q", "x"}, {"name", "1abc"}}).success);
+        QVERIFY(r.run("compute_vertex_scalar_by_expression", {{"q", "z"}, {"name", "hh"}}).success);
         QVERIFY(!r.run("compute_face_color_by_expression", {{"r", "hh"}, {"g", "0"}, {"b", "0"}, {"a", "255"}}).success);
         QVERIFY(r.run("compute_vertex_color_by_expression", {{"r", "hh"}, {"g", "0"}, {"b", "0"}, {"a", "255"}}).success);
         // An attribute that arrives with a name that is already a variable is not an error:
@@ -16201,31 +17362,26 @@ void FilterTests::expressionsReadCustomAttributesAsTheirOwnType()
 
     Document doc;
     const QString sphereKey = filterKeyForId(doc, QStringLiteral("create_sphere"));
-    const QString defVertKey = filterKeyForId(doc, QStringLiteral("define_custom_vertex_scalar_attribute"));
-    const QString defFaceKey = filterKeyForId(doc, QStringLiteral("define_custom_face_scalar_attribute"));
     const QString vertScalarKey = filterKeyForId(doc, QStringLiteral("compute_vertex_scalar_by_expression"));
     const QString faceScalarKey = filterKeyForId(doc, QStringLiteral("compute_face_scalar_by_expression"));
-    QVERIFY(!sphereKey.isEmpty() && !defVertKey.isEmpty() && !defFaceKey.isEmpty());
+    QVERIFY(!sphereKey.isEmpty());
     if (vertScalarKey.isEmpty())
         QSKIP("Expression filter plugin is not available in this build.");
 
     QVERIFY2(doc.runFilter(sphereKey, {}).success, "create_sphere failed");
     const int index = doc.currentMeshIndex();
 
-    // The float attributes come from the filters that make them; the int ones can only be
-    // made directly, since no filter writes an integer.
-    {
+    // The float attributes are scalars, from the filters that make them; the int ones can only
+    // be made directly, since no filter writes an integer. Each scalar is stored, not current,
+    // once the runs below write their result as "out".
+    const auto define = [&](const QString &key, const QString &name, const QString &expr) {
         MeshFilterParameterValues p;
-        p.insert(QStringLiteral("name"), QStringLiteral("ratio"));
-        p.insert(QStringLiteral("expr"), QStringLiteral("(z-zmin)/zdim"));
-        QVERIFY2(doc.runFilter(defVertKey, p).success, "define vertex float attribute");
-    }
-    {
-        MeshFilterParameterValues p;
-        p.insert(QStringLiteral("name"), QStringLiteral("half"));
-        p.insert(QStringLiteral("expr"), QStringLiteral("fi*0.5"));
-        QVERIFY2(doc.runFilter(defFaceKey, p).success, "define face float attribute");
-    }
+        p.insert(QStringLiteral("q"), expr);
+        p.insert(QStringLiteral("name"), name);
+        return doc.runFilter(key, p).success;
+    };
+    QVERIFY2(define(vertScalarKey, QStringLiteral("ratio"), QStringLiteral("(z-zmin)/zdim")), "vertex scalar");
+    QVERIFY2(define(faceScalarKey, QStringLiteral("half"), QStringLiteral("fi*0.5")), "face scalar");
     {
         VCGMesh &m = doc.mesh(index).mesh;
         auto vtag = Alloc::AddPerVertexAttribute<int>(m, "tag");
@@ -16239,6 +17395,7 @@ void FilterTests::expressionsReadCustomAttributesAsTheirOwnType()
     const auto runScalar = [&](const QString &key, const QString &expr) {
         MeshFilterParameterValues p;
         p.insert(QStringLiteral("q"), expr);
+        p.insert(QStringLiteral("name"), QStringLiteral("out"));
         p.insert(QStringLiteral("normalize"), false);
         p.insert(QStringLiteral("map"), false);
         const MeshFilterRunResult r = doc.runFilter(key, p);
@@ -16487,12 +17644,13 @@ void FilterTests::polylineComponentsColorsAndEdgeAttributes()
     QCOMPARE(int(mesh.vert[5].cC()[0]), 105);  // (90 + 120) / 2
     QVERIFY(doc.mesh(index).ioMask & vcg::tri::io::Mask::IOM_VERTCOLOR);
 
-    // Custom edge attributes, scalar and point, are read back by name in edge expressions.
+    // An edge scalar and a custom point attribute are read back by name in edge expressions.
     {
         MeshFilterParameterValues p;
         p.insert(QStringLiteral("name"), QStringLiteral("twice"));
-        p.insert(QStringLiteral("expr"), QStringLiteral("elen * 2"));
-        r = run(QStringLiteral("define_custom_edge_scalar_attribute"), p);
+        p.insert(QStringLiteral("q"), QStringLiteral("elen * 2"));
+        p.insert(QStringLiteral("selectedOnly"), false); // edge 4 is still selected
+        r = run(QStringLiteral("compute_edge_scalar_by_expression"), p);
         QVERIFY2(r.success, qPrintable(r.errorMessage));
     }
     {
@@ -16896,6 +18054,686 @@ void FilterTests::screenSelectionTouchingTakesWhatTheRegionGrazes()
     };
     QVERIFY(touchedAt(0.6, 1.0));
     QVERIFY(!touchedAt(0.0, 0.1));
+}
+
+// With Visible Only, a touched face counts as seen when its center, a corner or a side's
+// midpoint is. Looking straight down on one layer: a square at z = 0.5 hides most of the
+// triangle below it -- its center, two corners and all three side midpoints -- but not its
+// corner at (0.4, -0.4); a second triangle below lies wholly in the square's shadow. By
+// center the first triangle is hidden, touching it is seen by that corner, and the second
+// is hidden either way.
+void FilterTests::visibleOnlyTouchingCountsAFaceSeenByACorner()
+{
+    Document doc;
+    VCGMesh m;
+    using A = vcg::tri::Allocator<VCGMesh>;
+    A::AddVertex(m, vcg::Point3f(-0.4f, -0.4f, 0));  // face 0, corner seen at index 1
+    A::AddVertex(m, vcg::Point3f(0.4f, -0.4f, 0));
+    A::AddVertex(m, vcg::Point3f(0.0f, 0.4f, 0));
+    A::AddVertex(m, vcg::Point3f(-0.5f, -0.5f, 0));  // face 1, wholly hidden
+    A::AddVertex(m, vcg::Point3f(-0.1f, -0.5f, 0));
+    A::AddVertex(m, vcg::Point3f(-0.3f, 0.0f, 0));
+    A::AddVertex(m, vcg::Point3f(-0.6f, -0.6f, 0.5f));  // faces 2 and 3, the square
+    A::AddVertex(m, vcg::Point3f(0.3f, -0.6f, 0.5f));
+    A::AddVertex(m, vcg::Point3f(0.3f, 0.6f, 0.5f));
+    A::AddVertex(m, vcg::Point3f(-0.6f, 0.6f, 0.5f));
+    A::AddFace(m, size_t(0), size_t(1), size_t(2));
+    A::AddFace(m, size_t(3), size_t(4), size_t(5));
+    A::AddFace(m, size_t(6), size_t(7), size_t(8));
+    A::AddFace(m, size_t(6), size_t(8), size_t(9));
+    vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+    const int layer = doc.addMesh(m, QStringLiteral("shadowed"));
+    QVERIFY(layer >= 0);
+    doc.setCurrentMeshIndex(layer);
+
+    const auto select = [&](bool touch, bool lasso) {
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("space"), QStringLiteral("view3d"));
+        params.insert(QStringLiteral("camera_state"), QStringLiteral(
+            R"({"kind":"MeshLab.CameraState","version":1,"trackball":{"center":[0,0,0],)"
+            R"("rotation_xyzw":[0,0,0,1],"distance":3,"radius":1,"fov_y_degrees":60,)"
+            R"("projection":"orthographic"}})"));
+        params.insert(QStringLiteral("aspect"), 1.0);
+        if (lasso) {
+            params.insert(QStringLiteral("polygon"),
+                          QStringLiteral("[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]"));
+        } else {
+            params.insert(QStringLiteral("rect_min_x"), 0.0);
+            params.insert(QStringLiteral("rect_max_x"), 1.0);
+            params.insert(QStringLiteral("rect_min_y"), 0.0);
+            params.insert(QStringLiteral("rect_max_y"), 1.0);
+        }
+        params.insert(QStringLiteral("element"), QStringLiteral("face"));
+        params.insert(QStringLiteral("mode"), QStringLiteral("replace"));
+        params.insert(QStringLiteral("touch"), touch);
+        params.insert(QStringLiteral("visible_only"), true);
+        params.insert(QStringLiteral("expand_to"), QStringLiteral("none"));
+        const MeshFilterRunResult r = doc.runFilter(
+            filterKeyForId(doc, lasso ? QStringLiteral("select_by_screen_polygon")
+                                      : QStringLiteral("select_by_screen_rectangle")),
+            params);
+        QList<int> on;
+        if (!r.success)
+            return QList<int>({ -1 });
+        for (int i = 0; i < 4; ++i)
+            if (doc.mesh(layer).mesh.face[std::size_t(i)].IsS())
+                on.append(i);
+        return on;
+    };
+    for (const bool lasso : { false, true }) {
+        QCOMPARE(select(false, lasso), QList<int>({ 2, 3 }));
+        QCOMPARE(select(true, lasso), QList<int>({ 0, 2, 3 }));
+    }
+}
+
+// A polygon mesh stores triangles with faux diagonals, and a selection computed per triangle
+// could take half a quad. Quads A, B, C, D on a 2 x 2 grid, D split along its other diagonal,
+// and E meeting D at a corner only: faces 0-1 are A, 2-3 B, 4-5 C, 6-7 D, 8-9 E. A filter
+// that replaces the selection takes a polygon it reaches part of; one that edits it takes a
+// polygon it adds to and drops one it takes from; the rectangle decides before combining.
+// Counts are in polygons.
+// Named scalars (MeshScalars and the run step of MeshFilterPluginManager): the name follows the
+// filter's parameters, a filter that writes a new name keeps the scalar it replaced, the same
+// name replaces it, an edit in place keeps the name, the three scalar filters swap, rename and
+// remove, and undo brings every state back.
+void FilterTests::namedScalarsAreKeptSwappedAndUndone()
+{
+    using MeshScalars::Element;
+    VCGMesh sphere;
+    vcg::tri::Sphere(sphere, 2);
+    for (VCGVertex &v : sphere.vert)
+        v.Q() = v.P().X();
+    vcg::tri::UpdateBounding<VCGMesh>::Box(sphere);
+    Document doc;
+    const int layer = doc.addMesh(sphere, QStringLiteral("sphere"), vcg::tri::io::Mask::IOM_VERTQUALITY);
+    doc.setCurrentMeshIndex(layer);
+    const std::vector<float> xs = MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex);
+
+    const auto run = [&](const QString &id, const MeshFilterParameterValues &params = {}) {
+        const MeshFilterRunResult r = doc.runFilter(filterKeyForId(doc, id), params);
+        if (!r.success)
+            qWarning() << id << r.errorMessage;
+        return r;
+    };
+    const auto scalarFilter = [&](const QString &id, const QString &name, const QString &newName = {}) {
+        MeshFilterParameterValues p;
+        p.insert(QStringLiteral("element"), QStringLiteral("vertex"));
+        p.insert(QStringLiteral("name"), name);
+        if (!newName.isNull())
+            p.insert(QStringLiteral("newName"), newName);
+        return run(id, p);
+    };
+    const auto entry = [&]() -> Document::MeshEntry & { return doc.mesh(layer); };
+    const auto current = [&]() { return MeshScalars::currentName(entry(), Element::Vertex); };
+    const auto stored = [&]() { return MeshScalars::storedNames(entry().mesh, Element::Vertex); };
+    const auto values = [&](const QString &name) {
+        return name == current() ? MeshScalars::currentValues(entry().mesh, Element::Vertex)
+                                 : MeshScalars::storedValues(entry().mesh, Element::Vertex, name.toStdString());
+    };
+    // A state of the layer's vertex scalars: names, the current one first, and their values.
+    using State = std::vector<std::pair<QString, std::vector<float>>>;
+    const auto state = [&]() {
+        State out;
+        for (const QString &name : MeshScalars::names(entry(), Element::Vertex))
+            out.push_back({ name, values(name) });
+        return out;
+    };
+
+    // A file's scalar is named by default.
+    QCOMPARE(current(), QStringLiteral("quality"));
+    QVERIFY(stored().isEmpty());
+    std::vector<State> history { state() };
+
+    // The name follows the parameter: mean curvature by default. The run keeps what it replaced
+    // under its name, and the curvature it computed but did not choose under that one's name,
+    // not under VCGLib's KH and KG.
+    MeshFilterRunResult r = run(QStringLiteral("compute_curvature_discrete"));
+    QVERIFY(r.success);
+    QCOMPARE(current(), QStringLiteral("mean_curvature"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("gaussian_curvature"), QStringLiteral("quality") }));
+    QCOMPARE(values(QStringLiteral("quality")), xs);
+    QVERIFY2(r.infoMessages.join(QLatin1Char(' ')).contains(QStringLiteral("kept as 'quality'")),
+             qPrintable(r.infoMessages.join(QLatin1Char(' '))));
+    const std::vector<float> mean = values(QStringLiteral("mean_curvature"));
+    const std::vector<float> gaussian = values(QStringLiteral("gaussian_curvature"));
+    QVERIFY(mean != gaussian);
+    history.push_back(state());
+
+    // Another option, another name. The mean curvature kept is the run's own, not the copy of
+    // the scalar it replaced, which an edit in place has changed in between.
+    QVERIFY(run(QStringLiteral("normalize_vertex_scalar")).success);
+    QVERIFY(values(QStringLiteral("mean_curvature")) != mean);
+    const MeshFilterParameterValues gaussianType { { QStringLiteral("CurvatureType"), QStringLiteral("gaussian") } };
+    r = run(QStringLiteral("compute_curvature_discrete"), gaussianType);
+    QVERIFY(r.success);
+    QCOMPARE(current(), QStringLiteral("gaussian_curvature"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("mean_curvature"), QStringLiteral("quality") }));
+    QCOMPARE(values(QStringLiteral("gaussian_curvature")), gaussian);
+    QCOMPARE(values(QStringLiteral("mean_curvature")), mean);
+    history.push_back(state());
+
+    // The same name replaces: nothing more is kept.
+    QVERIFY(run(QStringLiteral("compute_curvature_discrete"), gaussianType).success);
+    QCOMPARE(stored().size(), 2);
+    history.push_back(state());
+
+    // An edit in place keeps the name.
+    QVERIFY(run(QStringLiteral("normalize_vertex_scalar")).success);
+    QCOMPARE(current(), QStringLiteral("gaussian_curvature"));
+    QCOMPARE(stored().size(), 2);
+    const std::vector<float> normalized = values(current());
+    QCOMPARE(*std::max_element(normalized.begin(), normalized.end()), 1.0f);
+    history.push_back(state());
+
+    // A transfer takes the name of what it transfers, and keeps nothing it did not replace.
+    QVERIFY(run(QStringLiteral("transfer_scalar_from_vertex_to_face")).success);
+    QCOMPARE(MeshScalars::currentName(entry(), Element::Face), QStringLiteral("gaussian_curvature"));
+    QVERIFY(MeshScalars::storedNames(entry().mesh, Element::Face).isEmpty());
+
+    // Set Current is a swap, and costs no geometry copy.
+    const std::uint64_t geometryRevision = entry().geometryRevision;
+    QVERIFY(scalarFilter(QStringLiteral("set_current_scalar"), QStringLiteral("quality")).success);
+    QCOMPARE(current(), QStringLiteral("quality"));
+    QCOMPARE(values(QStringLiteral("quality")), xs);
+    QCOMPARE(values(QStringLiteral("gaussian_curvature")), normalized);
+    QVERIFY(!stored().contains(QStringLiteral("quality")));
+    QCOMPARE(entry().geometryRevision, geometryRevision);
+    history.push_back(state());
+    QVERIFY(!scalarFilter(QStringLiteral("set_current_scalar"), QStringLiteral("nothing")).success);
+
+    // Rename, stored and current; a name must be a valid name no other attribute has.
+    QVERIFY(scalarFilter(QStringLiteral("rename_scalar"), QStringLiteral("gaussian_curvature"),
+                         QStringLiteral("curvature")).success);
+    QVERIFY(scalarFilter(QStringLiteral("rename_scalar"), QString(), QStringLiteral("x_coord")).success);
+    QCOMPARE(current(), QStringLiteral("x_coord"));
+    QCOMPARE(values(QStringLiteral("curvature")), normalized);
+    QVERIFY(!scalarFilter(QStringLiteral("rename_scalar"), QStringLiteral("x_coord"), QStringLiteral("1x")).success);
+    QVERIFY(!scalarFilter(QStringLiteral("rename_scalar"), QStringLiteral("x_coord"), QStringLiteral("x")).success);
+    QVERIFY(!scalarFilter(QStringLiteral("rename_scalar"), QStringLiteral("x_coord"), QStringLiteral("mean_curvature")).success);
+    history.push_back(state());
+
+    // Remove, stored and current: the element is left without a current scalar.
+    QVERIFY(scalarFilter(QStringLiteral("remove_scalar"), QStringLiteral("curvature")).success);
+    QVERIFY(scalarFilter(QStringLiteral("remove_scalar"), QString()).success);
+    QVERIFY(!MeshScalars::hasCurrent(entry(), Element::Vertex));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("mean_curvature") }));
+    history.push_back(state());
+
+    // Undo walks back through every state, names and values; redo forward again. Each scalar
+    // filter is its own step, as is the transfer, so the walk skips the states between.
+    const std::vector<int> undos { 2, 2, 2, 1, 1, 2, 1 };
+    for (int i = int(history.size()) - 1; i > 0; --i) {
+        for (int k = 0; k < undos[size_t(history.size() - 1 - size_t(i))]; ++k)
+            QVERIFY(doc.undo());
+        QVERIFY2(state() == history[size_t(i - 1)], qPrintable(QStringLiteral("after undoing to state %1").arg(i - 1)));
+    }
+    for (size_t i = 1; i < history.size(); ++i) {
+        for (int k = 0; k < undos[history.size() - 1 - i]; ++k)
+            QVERIFY(doc.redo());
+        QVERIFY2(state() == history[i], qPrintable(QStringLiteral("after redoing to state %1").arg(i)));
+    }
+
+    // A run that fails leaves no copy behind.
+    const size_t attributes = entry().mesh.vert_attr.size();
+    MeshFilterParameterValues broken;
+    broken.insert(QStringLiteral("q"), QStringLiteral("x +"));
+    QVERIFY(!run(QStringLiteral("compute_vertex_scalar_by_expression"), broken).success);
+    QCOMPARE(entry().mesh.vert_attr.size(), attributes);
+}
+
+// A name can follow a boolean parameter. An option that writes nothing to the scalar ("@current"
+// in the table) leaves it, and its name, as they were.
+void FilterTests::scalarNameFollowsABooleanOrIsLeftAlone()
+{
+    using MeshScalars::Element;
+    VCGMesh measured;
+    vcg::tri::Sphere(measured, 2);
+    vcg::tri::UpdateBounding<VCGMesh>::Box(measured);
+    VCGMesh reference;
+    vcg::tri::Sphere(reference, 2);
+    for (VCGVertex &v : reference.vert)
+        v.P() *= 1.5f;
+    vcg::tri::UpdateBounding<VCGMesh>::Box(reference);
+    Document doc;
+    const int layer = doc.addMesh(measured, QStringLiteral("measured"), 0);
+    const int other = doc.addMesh(reference, QStringLiteral("reference"), 0);
+    doc.setCurrentMeshIndex(layer);
+    const auto run = [&](const QString &id, const MeshFilterParameterValues &params) {
+        const MeshFilterRunResult r = doc.runFilter(filterKeyForId(doc, id), params);
+        if (!r.success)
+            qWarning() << id << r.errorMessage;
+        return r.success;
+    };
+    const auto current = [&]() { return MeshScalars::currentName(doc.mesh(layer), Element::Vertex); };
+    const auto stored = [&]() { return MeshScalars::storedNames(doc.mesh(layer).mesh, Element::Vertex); };
+
+    const QString distance = QStringLiteral("compute_distance_from_reference_mesh");
+    QVERIFY(run(distance, { { QStringLiteral("referenceMesh"), other }, { QStringLiteral("SignedDist"), true } }));
+    QCOMPARE(current(), QStringLiteral("signed_distance_to_reference"));
+    QVERIFY(run(distance, { { QStringLiteral("referenceMesh"), other }, { QStringLiteral("SignedDist"), false } }));
+    QCOMPARE(current(), QStringLiteral("distance_to_reference"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("signed_distance_to_reference") }));
+
+    const std::vector<float> before = MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex);
+    QVERIFY(run(QStringLiteral("compute_principal_curvature_directions_vcglib"),
+                { { QStringLiteral("CurvColorMethod"), QStringLiteral("none") } }));
+    QCOMPARE(current(), QStringLiteral("distance_to_reference"));
+    QCOMPARE(MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex), before);
+    QCOMPARE(stored(), QStringList({ QStringLiteral("signed_distance_to_reference") }));
+
+    // The same quantity has the same name from another backend; another option, another name.
+    QVERIFY(run(QStringLiteral("compute_curvature_trueform"), {}));
+    QCOMPARE(current(), QStringLiteral("mean_curvature"));
+    QVERIFY(run(QStringLiteral("compute_curvature_trueform"), { { QStringLiteral("measure"), QStringLiteral("gaussian") } }));
+    QCOMPARE(current(), QStringLiteral("gaussian_curvature"));
+    QVERIFY(stored().contains(QStringLiteral("mean_curvature")));
+    QVERIFY(run(QStringLiteral("remove_scalar"), { { QStringLiteral("name"), QStringLiteral("mean_curvature") } }));
+    QVERIFY(run(QStringLiteral("set_current_scalar"), { { QStringLiteral("name"), QStringLiteral("distance_to_reference") } }));
+    QVERIFY(run(QStringLiteral("remove_scalar"), { { QStringLiteral("name"), QStringLiteral("gaussian_curvature") } }));
+
+    // The harmonic solver's working attribute does not stay behind as a second copy.
+    QVERIFY(run(QStringLiteral("compute_harmonic_scalar_field"),
+                { { QStringLiteral("point1"), QVector3D(0, 0, -1) }, { QStringLiteral("point2"), QVector3D(0, 0, 1) } }));
+    QCOMPARE(current(), QStringLiteral("harmonic_field"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("distance_to_reference"), QStringLiteral("signed_distance_to_reference") }));
+}
+
+// A filter that uses the scalar as working storage (@scratch) leaves the user's as it was,
+// and leaves none where there was none.
+void FilterTests::scratchScalarIsPutBack()
+{
+    using MeshScalars::Element;
+    VCGMesh sphere;
+    vcg::tri::Sphere(sphere, 2);
+    for (VCGVertex &v : sphere.vert)
+        v.Q() = v.P().Y();
+    vcg::tri::UpdateBounding<VCGMesh>::Box(sphere);
+    Document doc;
+    const int layer = doc.addMesh(sphere, QStringLiteral("sphere"), vcg::tri::io::Mask::IOM_VERTQUALITY);
+    doc.setCurrentMeshIndex(layer);
+    QVERIFY(doc.runFilter(filterKeyForId(doc, QStringLiteral("rename_scalar")),
+                          { { QStringLiteral("newName"), QStringLiteral("height") } }).success);
+    const std::vector<float> heights = MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex);
+
+    const MeshFilterRunResult r = doc.runFilter(filterKeyForId(doc, QStringLiteral("flip_edges_by_curvature")), {});
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    QCOMPARE(MeshScalars::currentName(doc.mesh(layer), Element::Vertex), QStringLiteral("height"));
+    QCOMPARE(MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex), heights);
+    QVERIFY(MeshScalars::storedNames(doc.mesh(layer).mesh, Element::Vertex).isEmpty());
+
+    QVERIFY(doc.runFilter(filterKeyForId(doc, QStringLiteral("remove_scalar")), {}).success);
+    QVERIFY(doc.runFilter(filterKeyForId(doc, QStringLiteral("flip_edges_by_curvature")), {}).success);
+    QVERIFY(!MeshScalars::hasCurrent(doc.mesh(layer), Element::Vertex));
+}
+
+// An expression names its scalar in its `name` parameter: a new name keeps the scalar it
+// replaces, an empty one edits in place, a stored one is replaced, and one that is not an
+// identifier fails the run before it changes anything.
+void FilterTests::expressionScalarIsNamedByItsParameter()
+{
+    using MeshScalars::Element;
+    VCGMesh sphere;
+    vcg::tri::Sphere(sphere, 2);
+    for (VCGVertex &v : sphere.vert)
+        v.Q() = v.P().Z();
+    vcg::tri::UpdateBounding<VCGMesh>::Box(sphere);
+    Document doc;
+    const int layer = doc.addMesh(sphere, QStringLiteral("sphere"), vcg::tri::io::Mask::IOM_VERTQUALITY);
+    doc.setCurrentMeshIndex(layer);
+    const std::vector<float> zs = MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex);
+    const auto expression = [&](const QString &q, const QString &name) {
+        return doc.runFilter(filterKeyForId(doc, QStringLiteral("compute_vertex_scalar_by_expression")),
+                             { { QStringLiteral("q"), q }, { QStringLiteral("name"), name } });
+    };
+    const auto current = [&]() { return MeshScalars::currentName(doc.mesh(layer), Element::Vertex); };
+    const auto stored = [&]() { return MeshScalars::storedNames(doc.mesh(layer).mesh, Element::Vertex); };
+    const auto values = [&]() { return MeshScalars::currentValues(doc.mesh(layer).mesh, Element::Vertex); };
+
+    QVERIFY(expression(QStringLiteral("q * 2"), QStringLiteral("double_z")).success);
+    QCOMPARE(current(), QStringLiteral("double_z"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("quality") }));
+    QCOMPARE(MeshScalars::storedValues(doc.mesh(layer).mesh, Element::Vertex, "quality"), zs);
+    QCOMPARE(values()[1], 2 * zs[1]);
+
+    QVERIFY(expression(QStringLiteral("q + 1"), QString()).success);
+    QCOMPARE(current(), QStringLiteral("double_z"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("quality") }));
+    QCOMPARE(values()[1], 2 * zs[1] + 1);
+
+    QVERIFY(expression(QStringLiteral("0"), QStringLiteral("quality")).success);
+    QCOMPARE(current(), QStringLiteral("quality"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("double_z") }));
+    QCOMPARE(values()[1], 0.0f);
+
+    const MeshFilterRunResult bad = expression(QStringLiteral("q"), QStringLiteral("2 bad"));
+    QVERIFY(!bad.success);
+    QVERIFY2(bad.errorMessage.contains(QStringLiteral("not a valid name")), qPrintable(bad.errorMessage));
+    QCOMPARE(current(), QStringLiteral("quality"));
+    QCOMPARE(stored(), QStringList({ QStringLiteral("double_z") }));
+}
+
+// An expression reads every scalar of its element by name, the current one also as q (fq, eq),
+// in every expression filter. A name an expression already gives a meaning names no scalar; a
+// scalar that has one anyway, never named by MeshLab, leaves the built-in variable alone.
+void FilterTests::expressionsReadScalarsByName()
+{
+    using MeshScalars::Element;
+    using Mask = vcg::tri::io::Mask;
+    VCGMesh sphere;
+    vcg::tri::Sphere(sphere, 2);
+    for (VCGVertex &v : sphere.vert)
+        v.Q() = v.P().Z();
+    for (std::size_t i = 0; i < sphere.face.size(); ++i)
+        sphere.face[i].Q() = float(i);
+    vcg::tri::UpdateBounding<VCGMesh>::Box(sphere);
+    Document doc;
+    const int layer = doc.addMesh(sphere, QStringLiteral("sphere"), Mask::IOM_VERTQUALITY | Mask::IOM_FACEQUALITY);
+    doc.setCurrentMeshIndex(layer);
+    const auto run = [&](const char *id, const MeshFilterParameterValues &params) {
+        return doc.runFilter(filterKeyForId(doc, QString::fromLatin1(id)), params);
+    };
+    const auto scalar = [&](int index, Element element, const QString &name) {
+        const Document::MeshEntry &entry = doc.mesh(index);
+        return name == MeshScalars::currentName(entry, element)
+            ? MeshScalars::currentValues(entry.mesh, element)
+            : MeshScalars::storedValues(entry.mesh, element, name.toStdString());
+    };
+    const std::vector<float> zs = scalar(layer, Element::Vertex, QStringLiteral("quality"));
+    QCOMPARE(zs.size(), doc.mesh(layer).mesh.vert.size());
+
+    // The current scalar, unnamed, reads as quality; then stored, still as quality.
+    MeshFilterRunResult r = run("compute_vertex_scalar_by_expression",
+                                { { QStringLiteral("q"), QStringLiteral("quality * 2") },
+                                  { QStringLiteral("name"), QStringLiteral("double_z") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    r = run("compute_vertex_scalar_by_expression",
+            { { QStringLiteral("q"), QStringLiteral("double_z + quality + q") },
+              { QStringLiteral("name"), QStringLiteral("sum") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    const std::vector<float> sums = scalar(layer, Element::Vertex, QStringLiteral("sum"));
+    QCOMPARE(MeshScalars::currentName(doc.mesh(layer), Element::Vertex), QStringLiteral("sum"));
+    for (std::size_t i = 0; i < zs.size(); ++i)
+        QVERIFY2(std::abs(sums[i] - 5 * zs[i]) < 1e-5f, qPrintable(QString::number(i)));
+
+    // Faces: the current scalar by name and as fq, a stored one by name.
+    r = run("compute_face_scalar_by_expression", { { QStringLiteral("q"), QStringLiteral("quality + fi") },
+                                                   { QStringLiteral("name"), QStringLiteral("twice_index") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    r = run("compute_face_scalar_by_expression", { { QStringLiteral("q"), QStringLiteral("twice_index - quality + fq") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    QCOMPARE(MeshScalars::currentName(doc.mesh(layer), Element::Face), QStringLiteral("twice_index"));
+    const std::vector<float> faces = scalar(layer, Element::Face, QStringLiteral("twice_index"));
+    for (std::size_t i = 0; i < faces.size(); ++i)
+        QCOMPARE(faces[i], 3.0f * float(i));
+
+    // Every expression filter binds them, not only the scalar ones. A scalar named after a
+    // function leaves the function alone. Last: with vertices selected, a scalar filter that
+    // runs would work on the selection alone.
+    r = run("select_vertices_by_expression",
+            { { QStringLiteral("condSelect"), QStringLiteral("sum > 0 && quality > 0 && sum(1, 2) == 3") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    for (std::size_t i = 0; i < zs.size(); ++i)
+        QCOMPARE(doc.mesh(layer).mesh.vert[i].IsS(), zs[i] > 0);
+
+    // Expression variables of any element, and the parser's constants, name no scalar. The run
+    // is refused before it changes anything.
+    for (const char *variable : { "fq", "x", "elen", "bbdiag", "_pi" }) {
+        r = run("compute_vertex_scalar_by_expression", { { QStringLiteral("q"), QStringLiteral("0") },
+                                                         { QStringLiteral("name"), QString::fromLatin1(variable) } });
+        QVERIFY2(!r.success, variable);
+        QVERIFY2(r.errorMessage.contains(QStringLiteral("as a variable")), qPrintable(r.errorMessage));
+    }
+    r = run("rename_scalar", { { QStringLiteral("newName"), QStringLiteral("q") } });
+    QVERIFY(!r.success);
+    QCOMPARE(MeshScalars::currentName(doc.mesh(layer), Element::Vertex), QStringLiteral("sum"));
+    QCOMPARE(scalar(layer, Element::Vertex, QStringLiteral("sum")), sums);
+    // Nor does a point attribute take a scalar's name, current or stored: storing the current one
+    // under its name would replace the attribute.
+    for (const char *name : { "sum", "double_z" }) {
+        r = run("define_custom_vertex_point_attribute", { { QStringLiteral("name"), QString::fromLatin1(name) },
+                                                          { QStringLiteral("x_expr"), QStringLiteral("x") },
+                                                          { QStringLiteral("y_expr"), QStringLiteral("y") },
+                                                          { QStringLiteral("z_expr"), QStringLiteral("z") } });
+        QVERIFY2(!r.success, name);
+    }
+    QCOMPARE(MeshScalars::storedNames(doc.mesh(layer).mesh, Element::Vertex),
+             QStringList({ QStringLiteral("double_z"), QStringLiteral("quality") }));
+
+    // Edges, on a chain with lengths 1, 2, 3, 4. Stored scalars with names no MeshLab filter or
+    // file gives are not bound: elen does not hide the edge length, and neither _pi, a constant,
+    // nor a name past muParser's 100 characters makes binding throw.
+    VCGMesh chain;
+    vcg::tri::Allocator<VCGMesh>::AddVertices(chain, 5);
+    for (int i = 0; i < 5; ++i)
+        chain.vert[std::size_t(i)].P() = vcg::Point3f(float(i * (i + 1) / 2), 0.0f, 0.0f);
+    vcg::tri::Allocator<VCGMesh>::AddEdges(chain, 4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        chain.edge[i].V(0) = &chain.vert[i];
+        chain.edge[i].V(1) = &chain.vert[i + 1];
+    }
+    for (const std::string &name : { std::string("elen"), std::string("_pi"), std::string(101, 'a') }) {
+        auto shadow = vcg::tri::Allocator<VCGMesh>::AddPerEdgeAttribute<float>(chain, name);
+        for (std::size_t i = 0; i < 4; ++i)
+            shadow[i] = 100.0f;
+    }
+    vcg::tri::UpdateBounding<VCGMesh>::Box(chain);
+    const int polyline = doc.addMesh(chain, QStringLiteral("chain"), Mask::IOM_EDGEINDEX);
+    doc.setCurrentMeshIndex(polyline);
+    r = run("compute_edge_scalar_by_expression", { { QStringLiteral("q"), QStringLiteral("elen * (_pi > 3)") },
+                                                   { QStringLiteral("name"), QStringLiteral("length") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    r = run("compute_edge_scalar_by_expression", { { QStringLiteral("q"), QStringLiteral("10 * length + eq") } });
+    QVERIFY2(r.success, qPrintable(r.errorMessage));
+    QCOMPARE(scalar(polyline, Element::Edge, QStringLiteral("length")), std::vector<float>({ 11, 22, 33, 44 }));
+}
+
+// A layer a filter creates names its scalars itself: after the quantity it computes, or after
+// the source's when its values are the source's; undo and redo keep the names. A transfer names
+// what it wrote at run time, and Select Outliers keeps its probability as a scalar.
+void FilterTests::createdLayersNameTheirScalars()
+{
+    using MeshScalars::Element;
+    VCGMesh sphere;
+    vcg::tri::Sphere(sphere, 3);
+    for (VCGVertex &v : sphere.vert)
+        v.Q() = v.P().Z();
+    vcg::tri::UpdateBounding<VCGMesh>::Box(sphere);
+    VCGMesh bigger;
+    vcg::tri::Sphere(bigger, 3);
+    for (VCGVertex &v : bigger.vert)
+        v.P() *= 1.5f;
+    vcg::tri::UpdateBounding<VCGMesh>::Box(bigger);
+    Document doc;
+    const int layer = doc.addMesh(sphere, QStringLiteral("sphere"), vcg::tri::io::Mask::IOM_VERTQUALITY);
+    const int other = doc.addMesh(bigger, QStringLiteral("bigger"), 0);
+    doc.setCurrentMeshIndex(layer);
+    const auto run = [&](const QString &id, const MeshFilterParameterValues &params) {
+        const MeshFilterRunResult r = doc.runFilter(filterKeyForId(doc, id), params);
+        if (!r.success)
+            qWarning() << id << r.errorMessage;
+        return r;
+    };
+    const auto name = [&](int index) { return MeshScalars::currentName(doc.mesh(index), Element::Vertex); };
+    const auto stored = [&](int index) { return MeshScalars::storedNames(doc.mesh(index).mesh, Element::Vertex); };
+    QVERIFY(run(QStringLiteral("rename_scalar"), { { QStringLiteral("newName"), QStringLiteral("height") } }).success);
+
+    MeshFilterRunResult r = run(QStringLiteral("sample_surface_by_monte_carlo"), { { QStringLiteral("SampleNum"), 200 } });
+    QVERIFY(r.success);
+    QCOMPARE(r.newMeshIndices.size(), 1);
+    const std::uint64_t samples = doc.mesh(r.newMeshIndices.front()).meshId;
+    QCOMPARE(name(r.newMeshIndices.front()), QStringLiteral("height"));
+    QVERIFY(doc.undo());
+    QCOMPARE(doc.indexOfMeshId(samples), -1);
+    QVERIFY(doc.redo());
+    QVERIFY(doc.indexOfMeshId(samples) >= 0);
+    QCOMPARE(name(doc.indexOfMeshId(samples)), QStringLiteral("height"));
+
+    doc.setCurrentMeshIndex(layer);
+    r = run(QStringLiteral("measure_hausdorff_distance"),
+            { { QStringLiteral("SampledMesh"), layer }, { QStringLiteral("TargetMesh"), other },
+              { QStringLiteral("SaveSample"), true } });
+    QVERIFY(r.success);
+    QCOMPARE(r.newMeshIndices.size(), 2);
+    for (int index : r.newMeshIndices)
+        QCOMPARE(name(index), QStringLiteral("hausdorff_distance"));
+
+    doc.setCurrentMeshIndex(layer);
+    r = run(QStringLiteral("split_into_connected_components"), {});
+    QVERIFY(r.success);
+    QCOMPARE(name(r.newMeshIndices.front()), QStringLiteral("height"));
+    // Merging layers whose scalars have different names does not pick one.
+    r = run(QStringLiteral("merge_visible_layers"), { { QStringLiteral("DeleteLayer"), false } });
+    QVERIFY(r.success);
+    QCOMPARE(name(r.newMeshIndices.front()), QStringLiteral("quality"));
+
+    // The attribute transfer writes the source's scalar, or the distance to the source -- also
+    // when sampling its surface, half a radius away.
+    doc.setCurrentMeshIndex(other);
+    const auto transfer = [&](const char *option) {
+        return run(QStringLiteral("transfer_vertex_attributes_from_another_layer"),
+                   { { QStringLiteral("sourceMesh"), layer }, { QStringLiteral("ColorTransfer"), false },
+                     { QStringLiteral("UpperBound"), 1.0 }, { QString::fromLatin1(option), true } });
+    };
+    QVERIFY(transfer("QualityTransfer").success);
+    QCOMPARE(name(other), QStringLiteral("height"));
+    QVERIFY(transfer("QualityDistance").success);
+    QCOMPARE(name(other), QStringLiteral("transfer_distance"));
+    QCOMPARE(stored(other), QStringList({ QStringLiteral("height") }));
+    const std::vector<float> distances = MeshScalars::currentValues(doc.mesh(other).mesh, Element::Vertex);
+    const auto [low, high] = std::minmax_element(distances.begin(), distances.end());
+    QVERIFY2(*low > 0.45f && *high < 0.55f, qPrintable(QStringLiteral("%1 .. %2").arg(*low).arg(*high)));
+    r = run(QStringLiteral("transfer_vertex_scalar_by_smooth_interpolation"),
+            { { QStringLiteral("sourceMesh"), layer }, { QStringLiteral("cellSize"), 0.2 } });
+    QVERIFY(r.success);
+    QCOMPARE(name(other), QStringLiteral("height"));
+    QCOMPARE(stored(other), QStringList({ QStringLiteral("transfer_distance") }));
+
+    // VCGLib's outlierScore becomes the scalar outlier_score; made current, a second run replaces it.
+    doc.setCurrentMeshIndex(layer);
+    QVERIFY(run(QStringLiteral("select_outliers"), {}).success);
+    QCOMPARE(name(layer), QStringLiteral("height"));
+    QCOMPARE(stored(layer), QStringList({ QStringLiteral("outlier_score") }));
+    QVERIFY(!MeshScalars::nameInUse(doc.mesh(layer).mesh, Element::Vertex, QStringLiteral("outlierScore")));
+    QVERIFY(run(QStringLiteral("set_current_scalar"), { { QStringLiteral("name"), QStringLiteral("outlier_score") } }).success);
+    QVERIFY(run(QStringLiteral("select_outliers"), {}).success);
+    QCOMPARE(name(layer), QStringLiteral("outlier_score"));
+    QCOMPARE(stored(layer), QStringList({ QStringLiteral("height") }));
+
+    // Voronoi relaxation creates the samples and writes the distance on its source.
+    r = run(QStringLiteral("sample_surface_by_voronoi_relaxation"),
+            { { QStringLiteral("sampleNum"), 5 }, { QStringLiteral("iterNum"), 2 } });
+    QVERIFY(r.success);
+    QCOMPARE(name(layer), QStringLiteral("voronoi_seed_distance"));
+    QCOMPARE(stored(layer), QStringList({ QStringLiteral("height"), QStringLiteral("outlier_score") }));
+}
+
+void FilterTests::selectionKeepsPolygonsWhole()
+{
+    VCGMesh m;
+    using A = vcg::tri::Allocator<VCGMesh>;
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 3; ++x)
+            A::AddVertex(m, vcg::Point3f(float(x), float(y), 0));
+    A::AddVertex(m, vcg::Point3f(3, 2, 0));  // 9, 10, 11: E, with 8 at (2, 2)
+    A::AddVertex(m, vcg::Point3f(3, 3, 0));
+    A::AddVertex(m, vcg::Point3f(2, 3, 0));
+    // Each quad as two triangles, the faux diagonal from the first corner to the third.
+    const auto quad = [&](int a, int b, int c, int d) {
+        A::AddFace(m, size_t(a), size_t(b), size_t(c));
+        m.face.back().SetF(2);
+        A::AddFace(m, size_t(a), size_t(c), size_t(d));
+        m.face.back().SetF(0);
+    };
+    quad(0, 1, 4, 3);  // A
+    quad(1, 2, 5, 4);  // B
+    quad(3, 4, 7, 6);  // C
+    quad(5, 8, 7, 4);  // D: faces (5, 8, 7) and (5, 7, 4), only the second touches 4
+    quad(8, 9, 10, 11);  // E: touches D at 8, and (5, 8, 7) only
+    vcg::tri::UpdateBounding<VCGMesh>::Box(m);
+    Document doc;
+    const int layer = doc.addMesh(m, QStringLiteral("quads"), vcg::tri::io::Mask::IOM_BITPOLYGONAL);
+    QVERIFY(layer >= 0);
+    doc.setCurrentMeshIndex(layer);
+    QCOMPARE(doc.mesh(layer).polygonFaceCount, 5);
+
+    const auto selected = [&]() {
+        QList<int> on;
+        for (int i = 0; i < 10; ++i)
+            if (doc.mesh(layer).mesh.face[std::size_t(i)].IsS())
+                on.append(i);
+        return on;
+    };
+    const auto set = [&](const QList<int> &faces) {
+        VCGMesh &mesh = doc.mesh(layer).mesh;
+        for (int i = 0; i < 10; ++i)
+            faces.contains(i) ? mesh.face[std::size_t(i)].SetS() : mesh.face[std::size_t(i)].ClearS();
+        doc.markMeshSelectionChanged(layer);
+    };
+    const auto run = [&](const QString &id, const MeshFilterParameterValues &params) {
+        const MeshFilterRunResult r = doc.runFilter(filterKeyForId(doc, id), params);
+        if (!r.success)
+            qWarning() << r.errorMessage;
+        return r;
+    };
+    const QList<int> all = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+
+    // Replacing: half of D asked for, D taken -- whatever was selected before.
+    MeshFilterParameterValues expression;
+    expression.insert(QStringLiteral("condSelect"), QStringLiteral("fi == 7"));
+    for (const QList<int> &before : { QList<int>(), all }) {
+        set(before);
+        const MeshFilterRunResult r = run(QStringLiteral("select_faces_by_expression"), expression);
+        QVERIFY(r.success);
+        QCOMPARE(selected(), QList<int>({ 6, 7 }));
+        QVERIFY2(r.infoMessages.join(QLatin1Char(' ')).contains(QStringLiteral("1 / 5 faces")),
+                 qPrintable(r.infoMessages.join(QLatin1Char(' '))));
+    }
+
+    // Editing: dilating A reaches D's face (5, 7, 4) at the corner 4, and takes all of D;
+    // eroding A to D, E's corner 8 takes away D's face (5, 8, 7), and with it all of D.
+    MeshFilterParameterValues faces;
+    faces.insert(QStringLiteral("element"), QStringLiteral("face"));
+    set({ 0, 1 });
+    QVERIFY(run(QStringLiteral("dilate_selection"), faces).success);
+    QCOMPARE(selected(), QList<int>({ 0, 1, 2, 3, 4, 5, 6, 7 }));
+    QVERIFY(run(QStringLiteral("erode_selection"), faces).success);
+    QCOMPARE(selected(), QList<int>({ 0, 1, 2, 3, 4, 5 }));
+
+    // The rectangle, by center: the strip right of D's middle holds the center of (5, 8, 7)
+    // and of no other face. Replacing over a full selection keeps D whole, where judging by
+    // what changed would have dropped it; subtracting drops it whole.
+    const auto rectangle = [&](const QString &mode) {
+        MeshFilterParameterValues params;
+        params.insert(QStringLiteral("space"), QStringLiteral("view3d"));
+        params.insert(QStringLiteral("camera_state"), QStringLiteral(
+            R"({"kind":"MeshLab.CameraState","version":1,"trackball":{"center":[1.5,1.5,0],)"
+            R"("rotation_xyzw":[0,0,0,1],"distance":3,"radius":1,"fov_y_degrees":60,)"
+            R"("projection":"orthographic"}})"));
+        params.insert(QStringLiteral("aspect"), 1.0);
+        params.insert(QStringLiteral("rect_min_x"), 0.5);
+        params.insert(QStringLiteral("rect_max_x"), 0.6);
+        params.insert(QStringLiteral("rect_min_y"), 0.4);
+        params.insert(QStringLiteral("rect_max_y"), 0.6);
+        params.insert(QStringLiteral("element"), QStringLiteral("face"));
+        params.insert(QStringLiteral("mode"), mode);
+        params.insert(QStringLiteral("touch"), false);
+        params.insert(QStringLiteral("visible_only"), false);
+        params.insert(QStringLiteral("expand_to"), QStringLiteral("none"));
+        return run(QStringLiteral("select_by_screen_rectangle"), params).success;
+    };
+    set(all);
+    QVERIFY(rectangle(QStringLiteral("replace")));
+    QCOMPARE(selected(), QList<int>({ 6, 7 }));
+    set(all);
+    QVERIFY(rectangle(QStringLiteral("subtract")));
+    QCOMPARE(selected(), QList<int>({ 0, 1, 2, 3, 4, 5, 8, 9 }));
+    set({});
+    QVERIFY(rectangle(QStringLiteral("add")));
+    QCOMPARE(selected(), QList<int>({ 6, 7 }));
+
+    // The count of selected polygons, which the layer panel shows.
+    set({ 0, 1, 6, 7 });
+    QCOMPARE(vcg::tri::Clean<VCGMesh>::CountBitLargePolygons(doc.mesh(layer).mesh, true), 2);
 }
 
 // Integer attributes hold labels -- a part tag, a branch id -- and selecting by label is the

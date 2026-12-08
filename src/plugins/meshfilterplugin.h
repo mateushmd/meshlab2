@@ -2,6 +2,7 @@
 
 #include "selectionscope.h"
 
+#include <QMap>
 #include <QMetaType>
 #include <QVariant>
 #include <QString>
@@ -101,8 +102,21 @@ struct MeshFilterParameterDescriptor
     QVariant defaultValue;
     QVariant minValue;
     QVariant maxValue;
+    // A bound written as an @token (@qualityFMin, @bboxDiag, @faceCount...) is read off the
+    // current mesh: it sizes the editor and the percentage scale, but describes the data, not
+    // what the parameter accepts. A threshold past the data's range is a legitimate request
+    // (select everything below 0.3), and a script must run on meshes whose ranges differ.
+    // Only a literal bound is enforced: read it through hardMin()/hardMax().
+    bool minFromMesh = false;
+    bool maxFromMesh = false;
+    QVariant hardMin() const { return minFromMesh ? QVariant() : minValue; }
+    QVariant hardMax() const { return maxFromMesh ? QVariant() : maxValue; }
     int decimals = 3;
+    // An enum's options: listed in the descriptor, or, when `enumOptionsSource` names one
+    // (`"enumOptions": "@environmentMaps"`), read at the time they are needed, since what is
+    // installed can change while MeshLab runs. Read them through resolvedEnumOptions().
     std::vector<MeshFilterEnumOption> enumOptions;
+    QString enumOptionsSource;
     // FileOpen/FileSave are raw external paths. Mesh-associated texture slots
     // should use TextureRef/TextureOutputRef instead.
     QString fileDialogTitle;
@@ -142,6 +156,11 @@ struct MeshFilterParameterDescriptor
         return group.startsWith(QStringLiteral("advanced"), Qt::CaseInsensitive);
     }
 };
+
+// The options of an enum parameter: its own, or those its source lists now. The sources:
+// "@environmentMaps", the installed environment maps (EnvironmentRegistry), the default first.
+std::vector<MeshFilterEnumOption> resolvedEnumOptions(const MeshFilterParameterDescriptor &parameter);
+bool isKnownEnumOptionsSource(const QString &source);
 
 // Whether two parameter values are the same setting. Numbers compare by value with a
 // small tolerance, so an int editor against a default the JSON parsed as a double, or a
@@ -223,6 +242,28 @@ inline constexpr const char *kAssignMatrix = "assign_matrix";
 inline constexpr const char *kBakePositions = "bake_positions";
 }
 
+// One entry of a descriptor's scalarOutputs: either a name, or `parameter` and the name for
+// each of its enum options, or for "true" and "false" of a bool, in `names`. A name that
+// starts with `@` is a rule instead:
+//   @current   the framework leaves the names as the run left them: an edit in place keeps
+//              its scalar's name, and Set Current, Rename and Remove Scalar set names themselves
+//   @vertex    a transfer: the name of the vertex scalar the run started from
+//   @face      the same, from the face scalar
+//   @scratch   the run uses the scalar as working storage, and the framework puts back
+//              the one it found
+//   @parameter:<id>  the user names it, in that string parameter; empty means @current
+//   @result    the run names it, in MeshFilterRunResult::scalarNames, when the name depends
+//              on more than one parameter or on another layer's scalar
+// It describes the current layer. A filter names the scalars of the layers it creates itself
+// (MeshScalars::nameCurrent, or carryNames for its sources' values), as there is nothing there
+// to keep.
+struct MeshFilterScalarOutput
+{
+    QString name;
+    QString parameter;
+    QMap<QString, QString> names;
+};
+
 struct MeshFilterDescriptor
 {
     QString id;
@@ -279,6 +320,12 @@ struct MeshFilterDescriptor
     // FA=face attributes  FS=face selection  FP=face polygon (faux-edge) bits
     // WT=wedge texcoords  TX=texture images  TM=per-mesh transform matrix
     QStringList outputModifies;
+
+    // What the scalars this filter writes are called (`scalarOutputs` in filters.json), keyed
+    // "vertex", "face", "edge" to match VQ, FQ and EQ above. The framework stores the scalar
+    // the run replaced under its own name and gives the new one this. A kind the filter writes
+    // without an entry is named after the filter. See docs/design/adding_a_filter.md.
+    QMap<QString, MeshFilterScalarOutput> scalarOutputs;
 
     // Codes declaring volatile mesh data the framework must prepare before
     // calling runFilter().  The framework executes the corresponding VCG
@@ -411,6 +458,9 @@ struct MeshFilterRunResult
     // a filled section. One entry per new layer, in the order they were added; a short
     // list names the first few and leaves the rest to the declared tag.
     QStringList outputTags;
+    // For a manifest that declares a scalar "@result": what the run wrote, keyed "vertex",
+    // "face" or "edge" -- a name, or "@current" when it wrote nothing there.
+    QMap<QString, QString> scalarNames;
     QVector<MeshFilterVisualizationHint> visualizationHints;
     // Visibility sets for the run to leave behind -- the layers an alignment placed, say, so that
     // one click shows them. The framework stores each in the filter's undo step, from the indices

@@ -61,6 +61,11 @@ QJsonValue valueToJson(const QVector3D &v)
 {
     return QJsonArray{double(v.x()), double(v.y()), double(v.z())};
 }
+// [w, x, y, z]
+QJsonValue valueToJson(const QQuaternion &q)
+{
+    return QJsonArray{double(q.scalar()), double(q.x()), double(q.y()), double(q.z())};
+}
 
 template <typename E, std::enable_if_t<std::is_enum_v<E>, int> = 0>
 QJsonValue valueToJson(E v)
@@ -118,6 +123,26 @@ bool valueFromJson(const QJsonValue &j, QVector3D &v)
     return true;
 }
 
+// [w, x, y, z], kept as written (a hand-edited file need not be exact: its users normalize)
+bool valueFromJson(const QJsonValue &j, QQuaternion &q)
+{
+    if (!j.isArray())
+        return false;
+    const QJsonArray arr = j.toArray();
+    if (arr.size() != 4)
+        return false;
+    float wxyz[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        if (!parseFloatValue(arr[i], wxyz[i]))
+            return false;
+    }
+    const QQuaternion read(wxyz[0], wxyz[1], wxyz[2], wxyz[3]);
+    if (read.length() < 1e-6f)
+        return false;
+    q = read;
+    return true;
+}
+
 template <typename E, std::enable_if_t<std::is_enum_v<E>, int> = 0>
 bool valueFromJson(const QJsonValue &j, E &v)
 {
@@ -130,6 +155,7 @@ bool valueFromJson(const QJsonValue &j, E &v)
 // Floats compare with a tolerance; everything else exactly. This mirrors what the
 // hand-written writer did when deciding whether a value differed from the default.
 bool valuesEqual(float a, float b) { return fuzzyFloatEqual(a, b); }
+bool valuesEqual(const QQuaternion &a, const QQuaternion &b) { return qFuzzyCompare(a, b); }
 
 template <typename T>
 bool valuesEqual(const T &a, const T &b)
@@ -185,7 +211,7 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     if (!fieldsEqual(*this, o, &SettingsType::member)) \
         return false;
 
-// 50 fields
+// 55 fields
 #define MESHLAB2_GLOBAL_SETTINGS_FIELDS(F) \
     F("reference_grid", referenceGrid) \
     F("layer_arrangement", layerArrangement) \
@@ -198,7 +224,6 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     F("show_view_cameras", showViewCameras) \
     F("show_raster_cameras", showRasterCameras) \
     F("show_decorator_info", showDecoratorInfo) \
-    F("fill_texture_nearest_sampling", fillTextureNearestSampling) \
     F("show_bounding_box_corners", showBoundingBoxCorners) \
     F("show_bounding_box_dimensions", showBoundingBoxDimensions) \
     F("current_mesh_outline_color", currentMeshOutlineColor) \
@@ -215,6 +240,12 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     F("uv_texture_nearest_sampling", uvTextureNearestSampling) \
     F("scene_background_top_color", sceneBackgroundTopColor) \
     F("scene_background_bottom_color", sceneBackgroundBottomColor) \
+    F("scene_background", sceneBackground) \
+    F("environment", environmentId) \
+    F("environment_orientation", environmentOrientation) \
+    F("environment_exposure", environmentExposure) \
+    F("environment_intensity", environmentIntensity) \
+    F("headlight_intensity", headlightIntensity) \
     F("quality_histogram_bins", qualityHistogramBins) \
     F("quality_histogram_source", qualityHistogramSource) \
     F("quality_histogram_fixed_range", qualityHistogramFixedRange) \
@@ -238,7 +269,7 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     F("clip_plane_solid_cut", clipPlaneSolidCut) \
     F("clip_plane_solid_cut_color", clipPlaneSolidCutColor)
 
-// 47 flat fields; the two fill_* sub-objects are listed separately
+// 50 flat fields; the two fill_* sub-objects are listed separately
 #define MESHLAB2_PER_MESH_SETTINGS_FIELDS(F) \
     F("show_bounding_box", showBoundingBox) \
     F("bounding_box_style", boundingBoxStyle) \
@@ -266,6 +297,9 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     F("fill_lighting", fillLighting) \
     F("fill_backface_culling", fillBackfaceCulling) \
     F("fill_back_lighting", fillBackLighting) \
+    F("fill_texture_nearest_sampling", fillTextureNearestSampling) \
+    F("fill_opacity", fillOpacity) \
+    F("fill_transparency", fillTransparency) \
     F("fill_material", fillMaterial) \
     F("point_color_source", pointColorSource) \
     F("edge_color_source", edgeColorSource) \
@@ -312,7 +346,9 @@ bool fieldsEqual(const S &a, const S &b, T S::*member)
     F("roughness_index", roughnessIndex) \
     F("normal_scale", normalScale) \
     F("occlusion_strength", occlusionStrength) \
-    F("roughness_factor", roughnessFactor)
+    F("roughness_factor", roughnessFactor) \
+    F("metallic_source", metallicSource) \
+    F("metallic_factor", metallicFactor)
 
 // Each nested fill material is the same pattern one level down.
 #define MESHLAB2_DEFINE_NESTED(Type, FieldList, jsonName) \

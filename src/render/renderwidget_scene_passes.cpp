@@ -13,7 +13,8 @@ void RenderWidget::drawSceneBufferItem(
     QRhiGraphicsPipeline *pipeline,
     const PerMeshRenderSettings &settings,
     QRhiShaderResourceBindings *srb,
-    bool points)
+    bool points,
+    bool writeNormals)
 {
     if (!pipeline || !item.vertexBuffer || item.vertexCount <= 0)
         return;
@@ -33,7 +34,7 @@ void RenderWidget::drawSceneBufferItem(
         true,
         plan.lightDir,
         overrides,
-        ubufOffset);
+        ubufOffset, writeNormals ? 1.0f : 0.0f);
     setShaderResourcesWithOffset(cb, srb, ubufOffset);
     const QRhiCommandBuffer::VertexInput binding(item.vertexBuffer, 0);
     cb->setVertexInput(0, 1, &binding);
@@ -73,7 +74,7 @@ void RenderWidget::renderScenePointItems(
             if (m_rsGradTexture) {
                 srb = shaderResourcesForFillTextures(
                     nullptr, m_rsGradTexture.get(), nullptr, nullptr,
-                    m_renderSettings.fillTextureNearestSampling);
+                    settings.fillTextureNearestSampling);
             } else {
                 settings.fillPlain.radianceScaling = false;
             }

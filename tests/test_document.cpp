@@ -6,6 +6,9 @@
 #include <QTextStream>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -23,6 +26,7 @@
 #include "textureresampling.h"
 #include <QImageReader>
 #include "layerdata.h"
+#include "meshscalars.h"
 #include "helperprocess.h"
 #include "processmemoryinfo.h"
 #include <vcg/complex/allocate.h>
@@ -99,6 +103,9 @@ private slots:
     void loadObjWithMissingMaterialLibrary();
     void factoryDefaultObjImporterIsVcglib();
     void fileDialogsRememberWhereYouWere();
+    void plyListLongerThanItsDestinationIsRefused();
+    void objEdgeOutsideTheVerticesIsRefused();
+    void ptxScansOpenMergedOrAsLayers();
     void failedLoadSaysWhyNotJustThatItFailed();
     void addRasterImageCreatesDocumentLayer();
     void currentLayerKindFollowsMeshAndRasterSelection();
@@ -156,6 +163,8 @@ private slots:
     void plyFloatVertexColorsLoad();
     void plyEdgeColorsLoadAndRoundTrip();
     void plyEdgeScalarsRoundTrip();
+    void plyScalarsRoundTrip();
+    void plyReadsOtherToolsProperties();
     void polygonalOffExportSurvivesMalformedFaces();
     void saveAndLoadEmbeddedGLBTexture();
     void saveAndLoadDracoGLB();
@@ -181,7 +190,13 @@ private slots:
     void e57FarFromZeroKeepsItsPrecision();
     void lasFarFromZeroKeepsItsPrecision();
     void lasLoadOptions();
+    void lasScalarsKeepTheirFields();
+    void usdWritesEachVertexScalarByName();
     void layersFloatCannotHoldAreRefused();
+    void fbxImportsLayersAndMaterials();
+    void misnamedTexturesAreFound();
+    void gltfNodeMatricesAndMirroring();
+    void gltfAccessorsRespectBufferViews();
     void theDocumentOriginTravelsWithTheProject();
     void savingWritesTheTexturesNoFileHolds();
     void savingNamesTheLayersFileAndUndoKeepsIt();
@@ -1620,6 +1635,189 @@ void DocumentTests::failedLoadSaysWhyNotJustThatItFailed()
     QVERIFY2(reason.isEmpty(), qPrintable(reason));
 }
 
+// A PLY list's count comes from the file, and vcglib reads faces into fixed arrays: a count
+// larger than the array once overran the importer's stack (a coordinated disclosure, 2026-12).
+// It is refused before anything is written, and the load says why; the largest face the
+// importer holds, 255 corners, still loads.
+void DocumentTests::plyListLongerThanItsDestinationIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto write = [&](const QString &name, const QByteArray &bytes) {
+        const QString path = dir.filePath(name);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly))
+            return QString();
+        f.write(bytes);
+        return path;
+    };
+    // An ASCII polygon of `corners` vertices on a circle, as one face
+    const auto polygon = [](int corners) {
+        QByteArray b = "ply\nformat ascii 1.0\nelement vertex " + QByteArray::number(corners)
+                     + "\nproperty float x\nproperty float y\nproperty float z\n"
+                       "element face 1\nproperty list int int vertex_indices\nend_header\n";
+        for (int k = 0; k < corners; ++k) {
+            const double a = 2.0 * M_PI * k / corners;
+            b += QByteArray::number(std::cos(a)) + ' ' + QByteArray::number(std::sin(a)) + " 0\n";
+        }
+        b += QByteArray::number(corners);
+        for (int k = 0; k < corners; ++k)
+            b += ' ' + QByteArray::number(k);
+        return b + '\n';
+    };
+    // A binary triangle whose face list declares `count` indices (an int), followed by them
+    const auto binaryFace = [](qint32 count) {
+        QByteArray b = "ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
+                       "property float x\nproperty float y\nproperty float z\n"
+                       "element face 1\nproperty list int int vertex_indices\nend_header\n";
+        QDataStream out(&b, QIODevice::Append);
+        out.setByteOrder(QDataStream::LittleEndian);
+        out.setFloatingPointPrecision(QDataStream::SinglePrecision);
+        for (float c : { 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f })
+            out << c;
+        out << count;
+        for (qint32 k = 0; k < std::max<qint32>(count, 0); ++k)
+            out << qint32(k % 3);
+        return b;
+    };
+    const QByteArray rangeGrid =
+        "ply\nformat ascii 1.0\nobj_info num_cols 1\nobj_info num_rows 1\n"
+        "element vertex 1\nproperty float x\nproperty float y\nproperty float z\n"
+        "element range_grid 1\nproperty list uchar int vertex_indices\nend_header\n"
+        "0 0 0\n6 0 0 0 0 0 0\n";
+
+    const struct { const char *name; QByteArray bytes; } refused[] = {
+        { "ascii_256_corners.ply", polygon(256) },
+        { "binary_10000_corners.ply", binaryFace(10000) },
+        { "binary_negative_count.ply", binaryFace(-1) },
+        { "range_grid_6_points.ply", rangeGrid },
+    };
+    for (const auto &c : refused) {
+        const QString path = write(QString::fromLatin1(c.name), c.bytes);
+        QVERIFY(!path.isEmpty());
+        Document doc;
+        QString reason;
+        QVERIFY2(doc.loadMesh(path, &reason) != 0, c.name);
+        QVERIFY2(reason.contains(QStringLiteral("longer than allowed")),
+                 qPrintable(QStringLiteral("%1: %2").arg(QString::fromLatin1(c.name), reason)));
+        QCOMPARE(doc.meshCount(), 0);
+    }
+
+    Document doc;
+    QString reason;
+    QCOMPARE(doc.loadMesh(write(QStringLiteral("ascii_255_corners.ply"), polygon(255)), &reason), 0);
+    QVERIFY2(reason.isEmpty(), qPrintable(reason));
+    QCOMPARE(doc.mesh(0).mesh.FN(), 253);
+}
+
+// An OBJ edge ('l') names its vertices by index, from the file: one past the vertices once
+// became a pointer outside the mesh in a release build (a coordinated disclosure, 2026-12).
+// It is refused as a face's would be; a relative index, counted back from the last vertex
+// read, is the OBJ convention and still loads.
+void DocumentTests::objEdgeOutsideTheVerticesIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto load = [&](const char *name, const QByteArray &text, Document &doc, QString &reason) {
+        const QString path = dir.filePath(QString::fromLatin1(name));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text))
+            return -1;
+        f.write(text);
+        f.close();
+        return doc.loadMesh(path, &reason);
+    };
+    const QByteArray vertices = "v 0 0 0\nv 1 0 0\nv 0 1 0\n";
+    for (const char *edge : { "l 1 4\n", "l 50 2\n", "l -4 1\n" }) {
+        Document doc;
+        QString reason;
+        QVERIFY2(load("bad_edge.obj", vertices + edge, doc, reason) != 0, edge);
+        QVERIFY2(reason.contains(QStringLiteral("edge")), qPrintable(QStringLiteral("%1: %2").arg(QString::fromLatin1(edge).trimmed(), reason)));
+        QCOMPARE(doc.meshCount(), 0);
+    }
+    Document doc;
+    QString reason;
+    QCOMPARE(load("relative_edge.obj", vertices + "l -1 -3\n", doc, reason), 0);
+    QVERIFY2(reason.isEmpty(), qPrintable(reason));
+    const VCGMesh &m = doc.mesh(0).mesh;
+    QCOMPARE(m.EN(), 1);
+    QCOMPARE(int(vcg::tri::Index(m, m.edge[0].cV(0))), 2);
+    QCOMPARE(int(vcg::tri::Index(m, m.edge[0].cV(1))), 0);
+}
+
+void DocumentTests::ptxScansOpenMergedOrAsLayers()
+{
+    // Two scans, each a grid of samples written column by column and placed by the matrix in
+    // its header (transposed: the translation is the last row). The first, 3x3, at z = -2 in
+    // front of the scanner; the second, 2x2 and moved 10 along x, has one unsampled point at
+    // the origin, which leaves one of its two triangles.
+    const auto scan = [](int cols, int rows, const char *translation, int unsampled) {
+        QByteArray text = QByteArray::number(cols) + "\n" + QByteArray::number(rows) + "\n"
+            + "0 0 0\n1 0 0\n0 1 0\n0 0 1\n1 0 0 0\n0 1 0 0\n0 0 1 0\n" + translation + " 1\n";
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < rows; ++r)
+                text += c * rows + r == unsampled ? QByteArray("0 0 0 0.5\n")
+                                                  : QStringLiteral("%1 %2 -2 0.5\n").arg(c).arg(r).toLatin1();
+        return text;
+    };
+    const QByteArray twoScans = scan(3, 3, "0 0 0", -1) + scan(2, 2, "10 0 0", 3);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto write = [&](const char *name, const QByteArray &text) {
+        const QString path = dir.filePath(QString::fromLatin1(name));
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly))
+            f.write(text);
+        return path;
+    };
+    const QString path = write("room.ptx", twoScans);
+    const MeshFilterParameterValues triangles { { QStringLiteral("pointsOnly"), false } };
+
+    // Opened, both scans in one layer, the second placed by its matrix; the log points to
+    // Import Layers.
+    Document points;
+    QCOMPARE(points.loadMesh(path), 0);
+    QCOMPARE(points.meshCount(), 1);
+    // Each sample's fourth value, the return's intensity, is the scalar, named so.
+    QCOMPARE(MeshScalars::currentName(points.mesh(0), MeshScalars::Element::Vertex), QStringLiteral("intensity"));
+    const VCGMesh &cloud = points.mesh(0).mesh;
+    QCOMPARE(cloud.FN(), 0);
+    QVERIFY(cloud.VN() > 9);
+    vcg::Box3f box;
+    for (const auto &v : cloud.vert)
+        box.Add(v.cP());
+    // The second scan's points, moved by its matrix (some of its few samples have no neighbors
+    // to give them a normal, and are left out).
+    QVERIFY(box.max.X() >= 10.0f);
+    QVERIFY(std::any_of(points.logMessages().begin(), points.logMessages().end(),
+        [](const Document::LogEntry &e) { return e.message.contains(QStringLiteral("holds 2 meshes")); }));
+
+    Document mesh;
+    QCOMPARE(mesh.loadMesh(path, nullptr, QString(), nullptr, triangles), 0);
+    QCOMPARE(mesh.mesh(0).mesh.FN(), 8 + 1);
+    QCOMPARE(mesh.mesh(0).mesh.VN(), 9 + 3);
+
+    // Import Layers, a layer per scan.
+    Document layers;
+    QString error;
+    QVERIFY2(layers.importLayers(path, &error, triangles) == 0, qPrintable(error));
+    QCOMPARE(layers.meshCount(), 2);
+    QCOMPARE(layers.mesh(0).name, QStringLiteral("room scan 1"));
+    QCOMPARE(MeshScalars::currentName(layers.mesh(1), MeshScalars::Element::Vertex), QStringLiteral("intensity"));
+    QCOMPARE(layers.mesh(0).mesh.FN(), 8);
+    QCOMPARE(layers.mesh(1).mesh.FN(), 1);
+
+    // A file ending inside a scan, and a grid whose sample count overflows, are refused.
+    for (const QByteArray &bad : { twoScans.left(twoScans.size() - 12),
+             QByteArray("65536\n65537\n") + scan(1, 1, "0 0 0", -1).mid(4) }) {
+        Document doc;
+        QString reason;
+        QVERIFY(doc.loadMesh(write("bad.ptx", bad), &reason) != 0);
+        QVERIFY2(reason.contains(QStringLiteral("PTX")), qPrintable(reason));
+        QCOMPARE(doc.meshCount(), 0);
+    }
+}
+
 void DocumentTests::fileDialogsRememberWhereYouWere()
 {
     QTemporaryDir dir;
@@ -2178,6 +2376,7 @@ void DocumentTests::visibilitySetsSurviveAProjectRoundTripWhateverIsLeftOut()
     doc.addVisibilitySet(QStringLiteral("ac"), { idOf(0), idOf(2) });
     doc.addVisibilitySet(QStringLiteral("only a"), { idOf(0) });
     doc.addVisibilitySet(QStringLiteral("b"), { idOf(1) });
+    doc.setMeshVisible(0, false);
 
     QString error;
     const QString all = dir.filePath(QStringLiteral("all.mlp"));
@@ -2185,6 +2384,7 @@ void DocumentTests::visibilitySetsSurviveAProjectRoundTripWhateverIsLeftOut()
     Document back;
     QCOMPARE(back.loadMeshLabProject(all), 0);
     QCOMPARE(back.meshCount(), 3);
+    QVERIFY(!back.mesh(0).visible && back.mesh(1).visible && back.mesh(2).visible);
     QCOMPARE(back.visibilitySets().size(), size_t(3));
     QCOMPARE(back.visibilitySets()[0].name, QStringLiteral("ac"));
     back.showVisibilitySet(0);
@@ -2192,9 +2392,8 @@ void DocumentTests::visibilitySetsSurviveAProjectRoundTripWhateverIsLeftOut()
     back.showVisibilitySet(2);
     QVERIFY(!back.mesh(0).visible && back.mesh(1).visible && !back.mesh(2).visible);
 
-    // Hide the first layer and save only the visible ones: "ac" is left with c, which is now
-    // the file's second entry, "only a" has nothing left and is not written.
-    doc.setMeshVisible(0, false);
+    // Saving only visible layers leaves "ac" with c, which is now the file's second entry.
+    // "only a" has nothing left and is omitted.
     Document::MeshLabProjectSaveOptions options;
     options.onlyVisibleMeshes = true;
     const QString part = dir.filePath(QStringLiteral("part.mlp"));
@@ -3980,6 +4179,201 @@ void DocumentTests::plyEdgeScalarsRoundTrip()
     QVERIFY(!(bareDoc.mesh(bareIndex).ioMask & Mask::IOM_EDGEQUALITY));
 }
 
+namespace {
+// The header of a PLY file, up to end_header.
+QString plyHeader(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    QString header;
+    while (!file.atEnd()) {
+        const QString line = QString::fromLatin1(file.readLine());
+        header += line;
+        if (line.startsWith(QLatin1String("end_header")))
+            break;
+    }
+    return header;
+}
+
+// Relative: ASCII PLY writes floats with 7 significant digits, however small.
+bool closeTo(float a, float b)
+{
+    return std::abs(a - b) <= 1e-6f * std::max(std::abs(a), std::abs(b));
+}
+}
+
+// A layer's scalars survive a PLY save, binary and ASCII: the current ones in `quality`, with
+// the names a header comment records, and the stored ones as properties of their own -- `quality`
+// among them, written under another name because VCGLib reads `quality` as the current one.
+void DocumentTests::plyScalarsRoundTrip()
+{
+    using Mask = vcg::tri::io::Mask;
+    using MeshScalars::Element;
+
+    VCGMesh tetra;
+    vcg::tri::Tetrahedron(tetra);
+    Document doc;
+    const int index = doc.addMesh(tetra, QStringLiteral("scalars"),
+        Mask::IOM_VERTCOORD | Mask::IOM_FACEINDEX | Mask::IOM_VERTQUALITY | Mask::IOM_FACEQUALITY);
+    QVERIFY(index >= 0);
+    Document::MeshEntry &entry = doc.mesh(index);
+    // Deliberately awkward values: tiny, negative, large, zero.
+    const std::vector<float> curvature { 1e-7f, -3.25f, 12345.678f, 0.0f };
+    const std::vector<float> quality { 0.5f, 1.5f, 2.5f, 3.5f };
+    const std::vector<float> thickness { -1e-6f, 2e-8f, 7.0f, 1e6f };
+    const std::vector<float> escapedLooking { 9.0f, 8.0f, 7.0f, 6.0f };
+    const std::vector<float> faceCurrent { 0.25f, -0.25f, 4.0f, 8.0f };
+    const std::vector<float> region { 1.0f, 2.0f, 3.0f, 4.0f };
+    MeshScalars::setCurrentValues(entry.mesh, Element::Vertex, curvature);
+    MeshScalars::nameCurrent(entry, Element::Vertex, QStringLiteral("curvature"));
+    MeshScalars::store(entry.mesh, Element::Vertex, "quality", quality);
+    MeshScalars::store(entry.mesh, Element::Vertex, "thickness", thickness);
+    // A name that would read as an escaped one
+    MeshScalars::store(entry.mesh, Element::Vertex, "scalar_radius", escapedLooking);
+    MeshScalars::setCurrentValues(entry.mesh, Element::Face, faceCurrent);
+    MeshScalars::store(entry.mesh, Element::Face, "region", region);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    for (const bool binary : { false, true }) {
+        const QString path = dir.filePath(binary ? QStringLiteral("binary.ply") : QStringLiteral("ascii.ply"));
+        MeshIOSaveOptions options;
+        options.binary = binary;
+        QCOMPARE(doc.saveMesh(index, path, options), 0);
+
+        const QString header = plyHeader(path);
+        QVERIFY2(header.contains(QLatin1String("comment current_vertex_scalar curvature\n")), qPrintable(header));
+        QVERIFY2(!header.contains(QLatin1String("current_face_scalar")), qPrintable(header));
+        QVERIFY2(header.contains(QLatin1String("property float scalar_quality\n")), qPrintable(header));
+        QVERIFY2(header.contains(QLatin1String("property float scalar_scalar_radius\n")), qPrintable(header));
+        QVERIFY2(header.contains(QLatin1String("property float thickness\n")), qPrintable(header));
+
+        Document reloaded;
+        const int reloadedIndex = reloaded.loadMesh(path);
+        QVERIFY2(reloadedIndex >= 0, qPrintable(path));
+        const Document::MeshEntry &loaded = reloaded.mesh(reloadedIndex);
+        QCOMPARE(MeshScalars::names(loaded, Element::Vertex),
+                 QStringList({ "curvature", "quality", "scalar_radius", "thickness" }));
+        QCOMPARE(MeshScalars::names(loaded, Element::Face), QStringList({ "quality", "region" }));
+        const auto same = [](const std::vector<float> &got, const std::vector<float> &want) {
+            if (got.size() != want.size())
+                return false;
+            for (size_t i = 0; i < got.size(); ++i)
+                if (!closeTo(got[i], want[i]))
+                    return false;
+            return true;
+        };
+        QVERIFY(same(MeshScalars::currentValues(loaded.mesh, Element::Vertex), curvature));
+        QVERIFY(same(MeshScalars::storedValues(loaded.mesh, Element::Vertex, "quality"), quality));
+        QVERIFY(same(MeshScalars::storedValues(loaded.mesh, Element::Vertex, "thickness"), thickness));
+        QVERIFY(same(MeshScalars::storedValues(loaded.mesh, Element::Vertex, "scalar_radius"), escapedLooking));
+        QVERIFY(same(MeshScalars::currentValues(loaded.mesh, Element::Face), faceCurrent));
+        QVERIFY(same(MeshScalars::storedValues(loaded.mesh, Element::Face, "region"), region));
+    }
+}
+
+// Other tools' PLY files carry their per-element values as properties of any numeric type and
+// any name: each one VCGLib leaves alone is read, as float, into a stored scalar. A name that is
+// not an identifier is made one, giving way to the names that already are.
+void DocumentTests::plyReadsOtherToolsProperties()
+{
+    using MeshScalars::Element;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("foreign.ply"));
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("ply\n"
+                   "format binary_little_endian 1.0\n"
+                   "comment current_face_scalar not-a-name\n"
+                   "element vertex 3\n"
+                   "property float x\n"
+                   "property float y\n"
+                   "property float z\n"
+                   "property double temperature\n"
+                   "property uint label\n"
+                   "property uchar flow-rate\n"
+                   "property short flow_rate\n"
+                   "property float quality\n"
+                   "element face 1\n"
+                   "property list uchar int vertex_indices\n"
+                   "property float quality\n"
+                   "property ushort 2nd\n"
+                   "property uchar fi\n"
+                   "end_header\n");
+        QDataStream out(&file);
+        out.setByteOrder(QDataStream::LittleEndian);
+        out.setFloatingPointPrecision(QDataStream::SinglePrecision);
+        const double temperature[3] = { 21.5, -40.25, 1e10 };
+        const quint32 label[3] = { 7u, 4000000000u, 0u };
+        const quint8 flowDash[3] = { 1, 2, 255 };
+        const qint16 flowUnderscore[3] = { -300, 0, 300 };
+        for (int i = 0; i < 3; ++i) {
+            out << float(i) << float(i == 1) << float(i == 2);
+            out.setFloatingPointPrecision(QDataStream::DoublePrecision);
+            out << temperature[i];
+            out.setFloatingPointPrecision(QDataStream::SinglePrecision);
+            out << label[i] << flowDash[i] << flowUnderscore[i] << float(10 * i);
+        }
+        out << quint8(3) << qint32(0) << qint32(1) << qint32(2) << 0.75f << quint16(65000) << quint8(9);
+    }
+
+    Document doc;
+    const int index = doc.loadMesh(path);
+    QVERIFY(index >= 0);
+    const Document::MeshEntry &entry = doc.mesh(index);
+    QCOMPARE(MeshScalars::names(entry, Element::Vertex),
+             QStringList({ "quality", "flow_rate", "flow_rate_2", "label", "temperature" }));
+    QCOMPARE(MeshScalars::currentValues(entry.mesh, Element::Vertex), std::vector<float>({ 0.0f, 10.0f, 20.0f }));
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Vertex, "temperature"),
+             std::vector<float>({ 21.5f, -40.25f, 1e10f }));
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Vertex, "label"),
+             std::vector<float>({ 7.0f, float(4000000000u), 0.0f }));
+    // flow_rate is an identifier already, and keeps its name; flow-rate is made one, and yields.
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Vertex, "flow_rate"),
+             std::vector<float>({ -300.0f, 0.0f, 300.0f }));
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Vertex, "flow_rate_2"),
+             std::vector<float>({ 1.0f, 2.0f, 255.0f }));
+    // The face's current scalar is named by a comment that cannot name one: it keeps the default.
+    // fi is an identifier, but an expression variable too: it is made a name as 2nd is.
+    QCOMPARE(MeshScalars::names(entry, Element::Face), QStringList({ "quality", "_2nd", "fi_" }));
+    QCOMPARE(MeshScalars::currentValues(entry.mesh, Element::Face), std::vector<float>({ 0.75f }));
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Face, "_2nd"), std::vector<float>({ 65000.0f }));
+    QCOMPARE(MeshScalars::storedValues(entry.mesh, Element::Face, "fi_"), std::vector<float>({ 9.0f }));
+}
+
+// Every vertex scalar goes to USD as a primvar of its name, the one current included; a name
+// that is a standard primvar's is written as scalar_<name>.
+void DocumentTests::usdWritesEachVertexScalarByName()
+{
+    using MeshScalars::Element;
+    VCGMesh tetra;
+    vcg::tri::Tetrahedron(tetra);
+    Document doc;
+    const int index = doc.addMesh(tetra, QStringLiteral("scalars"),
+        vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_FACEINDEX | vcg::tri::io::Mask::IOM_VERTQUALITY);
+    Document::MeshEntry &entry = doc.mesh(index);
+    MeshScalars::setCurrentValues(entry.mesh, Element::Vertex, { 1, 2, 3, 4 });
+    MeshScalars::nameCurrent(entry, Element::Vertex, QStringLiteral("curvature"));
+    MeshScalars::store(entry.mesh, Element::Vertex, "thickness", { 5, 6, 7, 8 });
+    MeshScalars::store(entry.mesh, Element::Vertex, "st", { 9, 9, 9, 9 });
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("scalars.usda"));
+    if (doc.saveMaskCapability(path) == 0)
+        QSKIP("This build has no USD support.");
+    QCOMPARE(doc.saveMesh(index, path), 0);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QString usda = QString::fromUtf8(file.readAll());
+    QVERIFY2(usda.contains(QLatin1String("float[] primvars:curvature = [1, 2, 3, 4]")), qPrintable(usda));
+    QVERIFY2(usda.contains(QLatin1String("float[] primvars:thickness = [5, 6, 7, 8]")), qPrintable(usda));
+    QVERIFY2(usda.contains(QLatin1String("float[] primvars:scalar_st = [9, 9, 9, 9]")), qPrintable(usda));
+    QVERIFY(!usda.contains(QLatin1String("primvars:scalar ")));
+}
+
 void DocumentTests::plyEdgeColorsLoadAndRoundTrip()
 {
     using Mask = vcg::tri::io::Mask;
@@ -4863,6 +5257,19 @@ void DocumentTests::e57RoundTripsPointAttributes()
         QCOMPARE(v.cN(), mesh.vert[size_t(i)].cN());
         QCOMPARE(v.cQ(), mesh.vert[size_t(i)].cQ());
     }
+    QCOMPARE(MeshScalars::currentName(entry, MeshScalars::Element::Vertex), QStringLiteral("intensity"));
+
+    // The scalar called intensity is written as intensity, whichever scalar is current; values
+    // that do not reach down to 0 included.
+    Document::MeshEntry &edited = source.mesh(index);
+    MeshScalars::nameCurrent(edited, MeshScalars::Element::Vertex, QStringLiteral("curvature"));
+    MeshScalars::store(edited.mesh, MeshScalars::Element::Vertex, "intensity", { 10, 20, 30, 40, 50 });
+    const QString byName = dir.filePath(QStringLiteral("by_name.e57"));
+    QCOMPARE(source.saveMesh(index, byName, options), 0);
+    Document reloaded;
+    QCOMPARE(reloaded.loadMesh(byName), 0);
+    QCOMPARE(MeshScalars::currentValues(reloaded.mesh(0).mesh, MeshScalars::Element::Vertex),
+             std::vector<float>({ 10, 20, 30, 40, 50 }));
 }
 
 // A posed scan with one pinhole photo, itself posed relative to the scan (tilted 30 degrees
@@ -4962,13 +5369,21 @@ void DocumentTests::e57PanoramasBecomePinholeViews()
     const QString path = dir.filePath(QStringLiteral("panoramas.e57"));
     const int block = 8, blocksX = 16;
     auto blockColor = [](int bx, int by) { return qRgb(15 * bx, 60 + 40 * by, 255 - 15 * bx); };
-    struct Panorama { const char *guid; int blocksY; double bandDegrees; e57::Quaternion rotation; };
+    struct Panorama {
+        const char *guid;
+        int blocksY;
+        double bandDegrees;
+        e57::Quaternion rotation;
+        bool expectViews = true;
+    };
     const double pitch = -10 * M_PI / 180;
     const Panorama panoramas[] = {
         { "sphere", 8, 180, { std::cos(M_PI / 12), 0, 0, std::sin(M_PI / 12) } },
         // Turned 30 degrees about z, then pitched about the turned x: q = q_z * q_x
         { "band", 4, 45, { std::cos(M_PI / 12) * std::cos(pitch / 2), std::cos(M_PI / 12) * std::sin(pitch / 2),
                             std::sin(M_PI / 12) * std::sin(pitch / 2), std::sin(M_PI / 12) * std::cos(pitch / 2) } },
+        // A small band with uneven angular sampling exceeds the output budget.
+        { "over-budget band", 4, 4, { 1, 0, 0, 0 }, false },
     };
     const vcg::Point3d centre(2, 3, 1);
     {
@@ -5014,8 +5429,11 @@ void DocumentTests::e57PanoramasBecomePinholeViews()
 
     Document document;
     QCOMPARE(document.loadMesh(path), 0);
-    QVERIFY(document.rasterCount() > 2);
+    QCOMPARE(document.mesh(0).mesh.VN(), 1);
+    QCOMPARE(document.rasterCount(), 10); // six cube faces and four band views
     for (const Panorama &p : panoramas) {
+        if (!p.expectViews)
+            continue;
         const QString name = QString::fromLatin1(p.guid);
         // The level frame: the scanner's up is z, the image's +y gives the heading and the pitch.
         const vcg::Quaterniond q(p.rotation.w, p.rotation.x, p.rotation.y, p.rotation.z);
@@ -5213,6 +5631,16 @@ void DocumentTests::e57FarFromZeroKeepsItsPrecision()
 #endif
 }
 
+namespace {
+// Whether any line of the document's log contains text.
+bool logContains(const Document &doc, const QString &text)
+{
+    return std::any_of(doc.logMessages().begin(), doc.logMessages().end(),
+        [&](const Document::LogEntry &e) { return e.message.contains(text); });
+}
+
+} // namespace
+
 #if __has_include(<laszip/laszip_api.h>)
 namespace {
 
@@ -5271,6 +5699,7 @@ bool writeLasGrid(const QString &path, bool las14)
         point->intensity = laszip_U16(k);
         point->rgb[0] = laszip_U16((k % 256) * 257);
         point->gps_time = 3e8 + k * 0.01;
+        point->scan_direction_flag = (k / 100) % 2; // each row a scanline, the mirror turning between them
         if (las14) {
             point->extended_point_type = 1;
             point->extended_classification = laszip_U8(k % 3 + 41);
@@ -5295,12 +5724,6 @@ int lasGridIndex(const vcg::Point3d &origin, const vcg::Point3f &p, double *erro
     if (error)
         *error = (local - vcg::Point3d(i * 0.001, j * 0.001, 0)).Norm();
     return int(j * 100 + i);
-}
-
-bool logContains(const Document &doc, const QString &text)
-{
-    return std::any_of(doc.logMessages().begin(), doc.logMessages().end(),
-        [&](const Document::LogEntry &e) { return e.message.contains(text); });
 }
 
 } // namespace
@@ -5329,6 +5752,8 @@ void DocumentTests::lasFarFromZeroKeepsItsPrecision()
         QCOMPARE(mesh.VN(), 100 * 100 - 100);   // the withheld ones are not read
         const auto classification = Alloc::FindPerVertexAttribute<int>(mesh, "classification");
         QVERIFY(Alloc::IsValidHandle(mesh, classification));
+        const auto scanDirection = Alloc::FindPerVertexAttribute<int>(mesh, "scan_direction");
+        QVERIFY(Alloc::IsValidHandle(mesh, scanDirection));
         // Fields that are zero on every point make no attribute; GPS time is not kept by default.
         QVERIFY(!Alloc::IsValidHandle(mesh, Alloc::FindPerVertexAttribute<int>(mesh, "user_data")));
         QVERIFY(!Alloc::IsValidHandle(mesh, Alloc::FindPerVertexAttribute<float>(mesh, "scan_angle")));
@@ -5344,6 +5769,7 @@ void DocumentTests::lasFarFromZeroKeepsItsPrecision()
             worst = std::max(worst, error);
             seen.insert(k);
             QCOMPARE(classification[v], k % 3 + (las14 ? 41 : 1));
+            QCOMPARE(scanDirection[v], (k / 100) % 2);
             QCOMPARE(v.cQ(), float(k));
             QCOMPARE(int(v.cC()[0]), k % 256);
         }
@@ -5381,6 +5807,7 @@ void DocumentTests::lasFarFromZeroKeepsItsPrecision()
                     index % 3 + (las14 ? 41 : 1));
                 QCOMPARE(int(point->intensity), index);
                 QCOMPARE(int(point->rgb[0]), (index % 256) * 257);
+                QCOMPARE(int(point->scan_direction_flag), (index / 100) % 2);
             }
             laszip_close_reader(reader);
             laszip_destroy(reader);
@@ -5409,8 +5836,8 @@ void DocumentTests::lasLoadOptions()
     QVERIFY(writeLasGrid(path, false));
 
     Document doc;
-    // The budget, nine fields and GPS time.
-    QCOMPARE(doc.loadParameters(path).size(), size_t(11));
+    // The budget, ten fields and GPS time.
+    QCOMPARE(doc.loadParameters(path).size(), size_t(12));
     const MeshFilterParameterValues options { { QStringLiteral("maxPoints"), 1000 },
         { QStringLiteral("keepGpsTime"), true } };
     QCOMPARE(doc.loadMesh(path, nullptr, QString(), nullptr, options), 0);
@@ -5451,6 +5878,44 @@ void DocumentTests::lasLoadOptions()
     QVERIFY(!Alloc::IsValidHandle(bare.mesh, Alloc::FindPerVertexAttribute<int>(bare.mesh, "classification")));
     QVERIFY(bare.mesh.vert[123].cQ() == 0.0f);
     QVERIFY(bare.mesh.vert[123].cC() == vcg::Color4b(vcg::Color4b::White));
+#endif
+}
+
+// A LAS file's intensity is the current scalar, named so; the fields kept as scalars go back
+// to their fields by name, whichever of them is current: making GPS time current to look at it
+// does not write it as intensity, nor leave it out.
+void DocumentTests::lasScalarsKeepTheirFields()
+{
+#if !__has_include(<laszip/laszip_api.h>)
+    QSKIP("This build has no LAS support.");
+#else
+    using MeshScalars::Element;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("grid.las"));
+    QVERIFY(writeLasGrid(path, false));
+    const MeshFilterParameterValues keepGps { { QStringLiteral("keepGpsTime"), true } };
+    Document doc;
+    QCOMPARE(doc.loadMesh(path, nullptr, QString(), nullptr, keepGps), 0);
+    Document::MeshEntry &entry = doc.mesh(0);
+    QCOMPARE(MeshScalars::names(entry, Element::Vertex), QStringList({ "intensity", "gps_time" }));
+    const std::vector<float> gps = MeshScalars::storedValues(entry.mesh, Element::Vertex, "gps_time");
+    QString error;
+    QVERIFY2(MeshScalars::makeCurrent(entry, Element::Vertex, QStringLiteral("gps_time"), &error), qPrintable(error));
+
+    const QString saved = dir.filePath(QStringLiteral("saved.las"));
+    QCOMPARE(doc.saveMesh(0, saved), 0);
+    Document reloaded;
+    QCOMPARE(reloaded.loadMesh(saved, nullptr, QString(), nullptr, keepGps), 0);
+    const Document::MeshEntry &back = reloaded.mesh(0);
+    QCOMPARE(back.mesh.VN(), entry.mesh.VN());
+    QCOMPARE(MeshScalars::names(back, Element::Vertex), QStringList({ "intensity", "gps_time" }));
+    const std::vector<float> gpsBack = MeshScalars::storedValues(back.mesh, Element::Vertex, "gps_time");
+    for (size_t i = 0; i < back.mesh.vert.size(); ++i) {
+        // the grid's intensity is its point index
+        QCOMPARE(back.mesh.vert[i].cQ(), float(lasGridIndex(*reloaded.origin(), back.mesh.vert[i].cP())));
+        QVERIFY(std::abs(gpsBack[i] - gps[i]) < 1e-4f);
+    }
 #endif
 }
 
@@ -5500,6 +5965,367 @@ void DocumentTests::layersFloatCannotHoldAreRefused()
     QCOMPARE(doc.loadMesh(relative, &why), 0);
     QCOMPARE(doc.meshCount(), 2);
 #endif
+}
+
+// FBX, through ufbx: an ASCII file written here, Y-up in meters (UnitScaleFactor 100 cm), with
+// a textured quad moved 10 units along X and a red triangle. Imported, each node is a layer
+// placed by its matrix; opened, one layer with the quad moved; the quad keeps its polygon, its
+// UVs and its texture, the triangle takes its material's color as a face color.
+void DocumentTests::fbxImportsLayersAndMaterials()
+{
+    Document probe;
+    if (!probe.holdsScenes(QStringLiteral("probe.fbx")))
+        QSKIP("This build has no FBX support.");
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QImage checker(4, 4, QImage::Format_RGB32);
+    checker.fill(Qt::blue);
+    QVERIFY(checker.save(dir.filePath(QStringLiteral("checker.png"))));
+    const QString path = dir.filePath(QStringLiteral("scene.fbx"));
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write(R"(; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Objects:  {
+	Geometry: 1001, "Geometry::Quad", "Mesh" {
+		Vertices: *12 {
+			a: 0,0,0,1,0,0,1,1,0,0,1,0
+		}
+		PolygonVertexIndex: *4 {
+			a: 0,1,2,-4
+		}
+		GeometryVersion: 124
+		LayerElementUV: 0 {
+			Version: 101
+			Name: "map1"
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "IndexToDirect"
+			UV: *8 {
+				a: 0,0,1,0,1,1,0,1
+			}
+			UVIndex: *4 {
+				a: 0,1,2,3
+			}
+		}
+		LayerElementMaterial: 0 {
+			Version: 101
+			Name: ""
+			MappingInformationType: "AllSame"
+			ReferenceInformationType: "IndexToDirect"
+			Materials: *1 {
+				a: 0
+			}
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement:  {
+				Type: "LayerElementUV"
+				TypedIndex: 0
+			}
+			LayerElement:  {
+				Type: "LayerElementMaterial"
+				TypedIndex: 0
+			}
+		}
+	}
+	Geometry: 1002, "Geometry::Tri", "Mesh" {
+		Vertices: *9 {
+			a: 0,0,0,1,0,0,0,1,0
+		}
+		PolygonVertexIndex: *3 {
+			a: 0,1,-3
+		}
+		GeometryVersion: 124
+	}
+	Model: 2001, "Model::Quad", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",10,0,0
+		}
+	}
+	Model: 2002, "Model::Tri", "Mesh" {
+		Version: 232
+	}
+	Material: 3001, "Material::Textured", "" {
+		Version: 102
+		ShadingModel: "phong"
+		Properties70:  {
+			P: "DiffuseColor", "Color", "", "A",0.8,0.8,0.8
+		}
+	}
+	Material: 3002, "Material::Red", "" {
+		Version: 102
+		ShadingModel: "phong"
+		Properties70:  {
+			P: "DiffuseColor", "Color", "", "A",1,0,0
+			P: "DiffuseFactor", "Number", "", "A",1
+		}
+	}
+	Texture: 4001, "Texture::Checker", "" {
+		Type: "TextureVideoClip"
+		Version: 202
+		TextureName: "Texture::Checker"
+		FileName: "checker.png"
+		RelativeFilename: "checker.png"
+	}
+}
+Connections:  {
+	C: "OO",2001,0
+	C: "OO",1001,2001
+	C: "OO",3001,2001
+	C: "OP",4001,3001, "DiffuseColor"
+	C: "OO",2002,0
+	C: "OO",1002,2002
+	C: "OO",3002,2002
+}
+)");
+    }
+
+    Document imported;
+    QString error;
+    QVERIFY2(imported.importLayers(path, &error) == 0, qPrintable(error));
+    QCOMPARE(imported.meshCount(), 2);
+    QCOMPARE(imported.mesh(0).name, QStringLiteral("Quad"));
+    QCOMPARE(imported.mesh(1).name, QStringLiteral("Tri"));
+    QCOMPARE(imported.unit(), LengthUnit::Meter);
+    QVERIFY(qFuzzyCompare(imported.mesh(0).transform.column(3), QVector4D(10, 0, 0, 1)));
+    const VCGMesh &quad = imported.mesh(0).mesh;
+    QCOMPARE(quad.VN(), 4);
+    QCOMPARE(quad.FN(), 2);
+    QCOMPARE(imported.mesh(0).polygonFaceCount, 1);
+    QVERIFY(imported.mesh(0).ioMask & vcg::tri::io::Mask::IOM_WEDGTEXCOORD);
+    QCOMPARE(imported.mesh(0).materialSet.entries.size(), size_t(1));
+    QVERIFY(imported.mesh(0).materialSet.entries[0].baseColorTexture.filePath.endsWith(QStringLiteral("checker.png")));
+    for (const VCGFace &f : quad.face)
+        for (int k = 0; k < 3; ++k) {
+            QCOMPARE(int(f.cWT(k).N()), 0);
+            const VCGMesh::CoordType p = f.cV(k)->cP();
+            QVERIFY(std::abs(f.cWT(k).U() - p[0]) < 1e-6f && std::abs(f.cWT(k).V() - p[1]) < 1e-6f);
+        }
+    QVERIFY(imported.mesh(1).mesh.face[0].cC() == vcg::Color4b(255, 0, 0, 255));
+    QVERIFY(std::any_of(imported.logMessages().begin(), imported.logMessages().end(), [](const Document::LogEntry &e) {
+        return e.message.contains(QStringLiteral("Y-up"));
+    }));
+
+    Document flat;
+    QCOMPARE(flat.loadMesh(path), 0);
+    QCOMPARE(flat.meshCount(), 1);
+    QCOMPARE(flat.mesh(0).mesh.FN(), 3);
+    QVERIFY(logContains(flat, QStringLiteral("holds 2 meshes, merged into this layer")));
+    bool movedCorner = false;
+    for (const VCGVertex &v : flat.mesh(0).mesh.vert)
+        movedCorner |= (v.cP() - VCGMesh::CoordType(11, 1, 0)).Norm() < 1e-5f;
+    QVERIFY(movedCorner);
+}
+
+// Texture names a file states slightly wrong are found (findTextureFile): an absolute path
+// from another machine, a missing "textures/" or "../maps/" prefix, the case of a name
+// written on Windows, another image extension. A name that matches nothing stays missing, and
+// a guess is logged.
+void DocumentTests::misnamedTexturesAreFound()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QDir root(dir.path());
+    QVERIFY(root.mkpath(QStringLiteral("model/textures")) && root.mkpath(QStringLiteral("maps")));
+    QImage image(2, 2, QImage::Format_RGB32);
+    image.fill(Qt::green);
+    for (const QString name : { QStringLiteral("model/here.png"), QStringLiteral("model/textures/sub.png"),
+             QStringLiteral("maps/up.png"), QStringLiteral("model/Case.PNG"), QStringLiteral("model/textures/converted.png") })
+        QVERIFY(image.save(root.filePath(name)));
+    const QString mesh = root.filePath(QStringLiteral("model/mesh.obj"));
+    const auto find = [&](const QString &stated, bool expectGuess) {
+        bool guessed = !expectGuess;
+        const QString found = findTextureFile(mesh, stated, &guessed);
+        return guessed == expectGuess ? QDir(dir.path()).relativeFilePath(found) : QStringLiteral("<guess flag wrong>");
+    };
+    QCOMPARE(find(QStringLiteral("here.png"), false), QStringLiteral("model/here.png"));
+    QCOMPARE(find(QStringLiteral("textures/sub.png"), false), QStringLiteral("model/textures/sub.png"));
+    QCOMPARE(find(QStringLiteral("C:\\Users\\someone\\scan\\maps\\up.png"), true), QStringLiteral("maps/up.png"));
+    QCOMPARE(find(QStringLiteral("/home/someone/scan/textures/sub.png"), true), QStringLiteral("model/textures/sub.png"));
+    QCOMPARE(find(QStringLiteral("sub.png"), true), QStringLiteral("model/textures/sub.png"));
+    QCOMPARE(find(QStringLiteral("up.png"), true), QStringLiteral("maps/up.png"));
+    // On a case-insensitive file system (macOS, Windows) the name is found as it is, not guessed.
+    QCOMPARE(QFileInfo(findTextureFile(mesh, QStringLiteral("case.png"))).canonicalFilePath(),
+        QFileInfo(root.filePath(QStringLiteral("model/Case.PNG"))).canonicalFilePath());
+    QCOMPARE(find(QStringLiteral("converted.tga"), true), QStringLiteral("model/textures/converted.png"));
+    QVERIFY(findTextureFile(mesh, QStringLiteral("absent.png")).isEmpty());
+
+    // Through a load: the OBJ's material names the texture by an absolute path from elsewhere.
+    {
+        QFile mtl(root.filePath(QStringLiteral("model/mesh.mtl")));
+        QVERIFY(mtl.open(QIODevice::WriteOnly | QIODevice::Text));
+        mtl.write("newmtl skin\nmap_Kd D:\\work\\textures\\sub.png\n");
+        QFile obj(mesh);
+        QVERIFY(obj.open(QIODevice::WriteOnly | QIODevice::Text));
+        obj.write("mtllib mesh.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl skin\nf 1/1 2/2 3/3\n");
+    }
+    Document doc;
+    QCOMPARE(doc.loadMesh(mesh), 0);
+    QCOMPARE(doc.mesh(0).textureFilePaths.size(), 1);
+    QCOMPARE(QFileInfo(doc.mesh(0).textureFilePaths[0]).canonicalFilePath(),
+        QFileInfo(root.filePath(QStringLiteral("model/textures/sub.png"))).canonicalFilePath());
+    QVERIFY(std::any_of(doc.logMessages().begin(), doc.logMessages().end(), [](const Document::LogEntry &e) {
+        return e.level == Document::LogLevel::Warning && e.message.contains(QStringLiteral("was not where the file says"));
+    }));
+}
+
+// glTF node matrices are column-major: a node translated by its matrix moves its mesh. A node
+// that mirrors (negative determinant) keeps its triangles facing out, as their normals say.
+// Imported as separate layers, each mesh node is a layer placed by its matrix.
+// Measured on a Sketchfab export whose nodes carry matrices: read row-major, its cans were
+// sheared and scattered, and its one mirrored can was inside out.
+void DocumentTests::gltfNodeMatricesAndMirroring()
+{
+    QByteArray bin;
+    const float data[] = { 0, 0, 0, 1, 0, 0, 0, 1, 0,   // positions
+        0, 0, 1, 0, 0, 1, 0, 0, 1 };                    // normals
+    bin.append(reinterpret_cast<const char *>(data), sizeof(data));
+    const QString json = QStringLiteral(R"({
+  "asset": { "version": "2.0" },
+  "scene": 0,
+  "scenes": [ { "nodes": [ 0, 1 ] } ],
+  "nodes": [
+    { "mesh": 0, "matrix": [ 1,0,0,0, 0,1,0,0, 0,0,1,0, 10,20,30,1 ] },
+    { "mesh": 0, "matrix": [ -1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 ] }
+  ],
+  "meshes": [ { "primitives": [ { "attributes": { "POSITION": 0, "NORMAL": 1 } } ] } ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 36, "byteLength": 36 }
+  ],
+  "buffers": [ { "byteLength": 72, "uri": "data:application/octet-stream;base64,%1" } ]
+})").arg(QString::fromLatin1(bin.toBase64()));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("nodes.gltf"));
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write(json.toUtf8());
+    }
+    Document doc;
+    QCOMPARE(doc.loadMesh(path), 0);
+    const VCGMesh &mesh = doc.mesh(0).mesh;
+    QCOMPARE(mesh.FN(), 2);
+    // Opened, its two meshes are merged, and the log says where to read them apart.
+    QVERIFY(logContains(doc, QStringLiteral("holds 2 meshes, merged into this layer: File > Import Layers")));
+    bool translatedCorner = false, mirroredCorner = false;
+    for (const VCGVertex &v : mesh.vert) {
+        translatedCorner |= (v.cP() - VCGMesh::CoordType(11, 20, 30)).Norm() < 1e-5f;
+        mirroredCorner |= (v.cP() - VCGMesh::CoordType(-1, 0, 0)).Norm() < 1e-5f;
+    }
+    QVERIFY(translatedCorner);
+    QVERIFY(mirroredCorner);
+    for (const VCGFace &f : mesh.face) {
+        const VCGMesh::CoordType geometric = (f.cV(1)->cP() - f.cV(0)->cP()) ^ (f.cV(2)->cP() - f.cV(0)->cP());
+        QVERIFY(geometric * f.cV(0)->cN() > 0);
+    }
+
+    // Imported as layers: one per mesh node, its mesh in its own coordinates (the mirror is in
+    // the layer matrix, so its triangles keep their winding), its world matrix the layer's.
+    Document layered;
+    // Read as layers, not written as them: glTF's writer saves one mesh.
+    QVERIFY(layered.holdsScenes(path));
+    QVERIFY(!layered.savesScenes(path));
+    QString error;
+    QVERIFY2(layered.importLayers(path, &error) == 0, qPrintable(error));
+    QCOMPARE(layered.meshCount(), 2);
+    QVERIFY(qFuzzyCompare(layered.mesh(0).transform.column(3), QVector4D(10, 20, 30, 1)));
+    QVERIFY(layered.mesh(1).transform.determinant() < 0);
+    for (int i = 0; i < 2; ++i) {
+        const VCGMesh &local = layered.mesh(i).mesh;
+        QCOMPARE(local.FN(), 1);
+        QVERIFY((local.vert[1].cP() - VCGMesh::CoordType(1, 0, 0)).Norm() < 1e-6f);
+        const VCGFace &f = local.face[0];
+        QVERIFY(((f.cV(1)->cP() - f.cV(0)->cP()) ^ (f.cV(2)->cP() - f.cV(0)->cP())) * f.cV(0)->cN() > 0);
+    }
+
+    // An acyclic hierarchy just past the importer limit must fail without
+    // publishing the first root's geometry. This fixture has only 130 nodes.
+    QJsonObject deepScene = QJsonDocument::fromJson(json.toUtf8()).object();
+    QJsonArray nodes = deepScene.value(QStringLiteral("nodes")).toArray();
+    for (int child = 1; child <= 128; ++child)
+        nodes.append(QJsonObject{{QStringLiteral("children"), QJsonArray{child}}});
+    deepScene.insert(QStringLiteral("nodes"), nodes);
+    deepScene.insert(QStringLiteral("scenes"), QJsonArray{
+        QJsonObject{{QStringLiteral("nodes"), QJsonArray{0, 129}}}});
+    QFile deepFile(dir.filePath(QStringLiteral("deep.gltf")));
+    QVERIFY(deepFile.open(QIODevice::WriteOnly));
+    const QByteArray deepJson = QJsonDocument(deepScene).toJson();
+    QCOMPARE(deepFile.write(deepJson), deepJson.size());
+    deepFile.close();
+    Document refused;
+    QVERIFY(refused.loadMesh(deepFile.fileName()) != 0);
+    QCOMPARE(refused.meshCount(), 0);
+}
+
+void DocumentTests::gltfAccessorsRespectBufferViews()
+{
+    const float positions[] = {0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    QByteArray bin(reinterpret_cast<const char *>(positions), sizeof(positions));
+    bin.append("\x00\x01\x02\x00", 4);
+    const QString fixture = QStringLiteral(R"({
+  "asset": { "version": "2.0" },
+  "scenes": [ { "nodes": [0] } ],
+  "nodes": [ { "mesh": 0 } ],
+  "meshes": [ { "primitives": [ { "attributes": { "POSITION": 0 }, "indices": 1 } ] } ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+    { "bufferView": 1, "componentType": 5121, "count": 3, "type": "SCALAR" }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteLength": %1, "byteStride": 16 },
+    { "buffer": 0, "byteOffset": 44, "byteLength": %2 }
+  ],
+  "buffers": [ { "byteLength": 48, "uri": "data:application/octet-stream;base64,%3" } ]
+})");
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("triangle.gltf"));
+    // The positions have no padding after the last element. All the actual
+    // reads fit the backing buffer even when a declared view is shortened.
+    const struct { int positions, indices; bool valid; } cases[] = {
+        {44, 3, true}, {43, 3, false}, {44, 2, false}, {44, 5, false}
+    };
+    for (const auto &test : cases) {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray json = fixture.arg(test.positions).arg(test.indices)
+                                    .arg(QString::fromLatin1(bin.toBase64())).toUtf8();
+        QCOMPARE(file.write(json), json.size());
+        file.close();
+
+        Document doc;
+        const int result = doc.loadMesh(path);
+        if (test.valid) {
+            QCOMPARE(result, 0);
+            QCOMPARE(doc.mesh(0).mesh.FN(), 1);
+        } else {
+            QVERIFY(result != 0);
+            QCOMPARE(doc.meshCount(), 0);
+        }
+    }
 }
 
 // A project keeps the origin its layers are relative to: a PLY layer, saved relative to it,

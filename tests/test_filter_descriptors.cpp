@@ -11,6 +11,7 @@
 
 #include "document.h"
 #include "filterpresentation.h"
+#include "meshscalars.h"
 #include "filtercategories.h"
 #include "selectionscope.h"
 
@@ -180,6 +181,8 @@ private slots:
     void descriptorConforms_data();
     void descriptorConforms();
     void selectionFiltersDeclareWhatTheySelect();
+    void scalarWritersNameWhatTheyWrite();
+    void expressionVariablesCannotNameAScalar();
     void selectionScopeIsDeclaredNotHandWritten();
     void transformResultIsDeclaredNotHandWritten();
     void singleMeshFiltersUseTheCurrentLayer();
@@ -201,6 +204,7 @@ private:
     void checkParameters(const MeshFilterDescriptor &d, QStringList &problems) const;
     void checkHelpText(const MeshFilterDescriptor &d, QStringList &problems) const;
     void checkCodes(const MeshFilterDescriptor &d, QStringList &problems) const;
+    void checkScalarOutputs(const MeshFilterDescriptor &d, QStringList &problems) const;
     void checkReferences(const MeshFilterDescriptor &d, QStringList &problems) const;
 
     Document m_doc;
@@ -470,7 +474,12 @@ void FilterDescriptorTests::checkParameters(const MeshFilterDescriptor &d,
         if (p.helpMarkdown.trimmed().isEmpty())
             problems << QStringLiteral("parameter '%1' has no help text").arg(p.id);
 
-        if (p.type == MeshFilterParameterType::Enum) {
+        if (p.type == MeshFilterParameterType::Enum && !p.enumOptionsSource.isEmpty()) {
+            // Listed at run time: the source must be one the framework knows
+            if (!isKnownEnumOptionsSource(p.enumOptionsSource))
+                problems << QStringLiteral("enum parameter '%1' names an unknown options source '%2'")
+                                .arg(p.id, p.enumOptionsSource);
+        } else if (p.type == MeshFilterParameterType::Enum) {
             if (p.enumOptions.empty()) {
                 problems << QStringLiteral("enum parameter '%1' declares no options").arg(p.id);
             } else {
@@ -519,14 +528,34 @@ void FilterDescriptorTests::checkParameters(const MeshFilterDescriptor &d,
         }
     }
 
-    // enabledWhen names the bool parameter that gates the editor; a typo silently
-    // leaves the control permanently enabled.
+    // enabledWhen names the bool parameter that gates the editor (`flag`, `!flag`), or an enum
+    // and the options it is enabled for (`mode=a|b`); a typo silently leaves the control
+    // permanently enabled.
     for (const auto &p : d.parameters) {
         QString gate = p.enabledWhen;
         if (gate.startsWith(QLatin1Char('!')))
             gate = gate.mid(1);
         if (gate.isEmpty())
             continue;
+        if (const int equals = gate.indexOf(QLatin1Char('=')); equals > 0) {
+            const QString enumId = gate.left(equals);
+            const auto it = std::find_if(d.parameters.begin(), d.parameters.end(),
+                                         [&](const auto &q) { return q.id == enumId; });
+            if (it == d.parameters.end() || it->type != MeshFilterParameterType::Enum) {
+                problems << QStringLiteral("parameter '%1' is gated on '%2', which is not an enum "
+                                           "it declares").arg(p.id, enumId);
+                continue;
+            }
+            for (const QString &option : gate.mid(equals + 1).split(QLatin1Char('|'))) {
+                const bool listed = std::any_of(it->enumOptions.begin(), it->enumOptions.end(),
+                                                [&](const auto &o) { return o.id == option; });
+                if (!listed) {
+                    problems << QStringLiteral("parameter '%1' is gated on option '%2', which "
+                                               "'%3' does not offer").arg(p.id, option, enumId);
+                }
+            }
+            continue;
+        }
         if (!ids.contains(gate)) {
             problems << QStringLiteral("parameter '%1' is gated on '%2', which it does not "
                                        "declare").arg(p.id, gate);
@@ -641,11 +670,22 @@ void FilterDescriptorTests::checkCodes(const MeshFilterDescriptor &d,
     // VS/FS does. On a filter that produces new layers instead there is no current mesh
     // being modified, so the codes describe nothing and the two consumers above would be
     // acting on a mesh the filter never touched. 28 filters had accumulated one anyway.
-    if (!d.outputModifies.isEmpty()
+    // The one exception is a scalar code named in scalarOutputs: a filter that creates layers
+    // can still write its source layer's scalar (Sample Surface by Voronoi Relaxation), and
+    // the framework then keeps the scalar it replaced.
+    QStringList unexplained;
+    for (const QString &code : d.outputModifies) {
+        const bool namedScalar = code.size() == 2 && code.at(1) == QLatin1Char('Q')
+            && std::any_of(d.scalarOutputs.keyBegin(), d.scalarOutputs.keyEnd(),
+                           [&](const QString &key) { return !key.isEmpty() && key.at(0).toUpper() == code.at(0); });
+        if (!namedScalar)
+            unexplained << code;
+    }
+    if (!unexplained.isEmpty()
         && d.outputDomain != MeshFilterOutputDomain::ModifyCurrentMesh) {
         problems << QStringLiteral("declares outputModifies (%1) but does not modify the "
                                    "current mesh")
-                        .arg(d.outputModifies.join(QStringLiteral(", ")));
+                        .arg(unexplained.join(QStringLiteral(", ")));
     }
     for (const QString &code : d.outputModifies) {
         if (!outputModifyCodes().contains(code))
@@ -654,6 +694,85 @@ void FilterDescriptorTests::checkCodes(const MeshFilterDescriptor &d,
     for (const QString &code : d.inputPrepare) {
         if (!inputPrepareCodes().contains(code))
             problems << QStringLiteral("unknown inputPrepare code '%1'").arg(code);
+    }
+    checkScalarOutputs(d, problems);
+}
+
+// scalarOutputs names what a filter's VQ, FQ and EQ write (MeshScalars, the run step in
+// MeshFilterPluginManager). The loader keeps it as written, so everything that would make the
+// framework name a scalar wrongly, or not at all, is decided here.
+void FilterDescriptorTests::checkScalarOutputs(const MeshFilterDescriptor &d,
+                                               QStringList &problems) const
+{
+    // A declared name is lowercase snake_case; a user's rename only has to be an identifier.
+    static const QRegularExpression nameRe(QStringLiteral("^[a-z][a-z0-9_]*$"));
+    const auto checkName = [&](const QString &where, const QString &name) {
+        if (!nameRe.match(name).hasMatch() || !MeshScalars::isValidName(name))
+            problems << QStringLiteral("scalarOutputs %1: '%2' is not a lowercase snake_case name").arg(where, name);
+    };
+    for (auto it = d.scalarOutputs.constBegin(); it != d.scalarOutputs.constEnd(); ++it) {
+        const QString &key = it.key();
+        const MeshFilterScalarOutput &out = it.value();
+        const auto element = MeshScalars::parseElement(key);
+        if (!element) {
+            problems << QStringLiteral("scalarOutputs key '%1' is not vertex, face or edge").arg(key);
+            continue;
+        }
+        const QString code = QStringLiteral("%1Q").arg(key.at(0).toUpper());
+        const bool scratch = out.name == QLatin1String("@scratch");
+        // A scratch run leaves the scalar as it found it, so it writes nothing to declare.
+        if (scratch == d.outputModifies.contains(code)) {
+            problems << (scratch ? QStringLiteral("scalarOutputs %1 is @scratch but outputModifies declares %2")
+                                 : QStringLiteral("scalarOutputs %1 has no %2 in outputModifies")).arg(key, code);
+        }
+        if (!out.parameter.isEmpty()) {
+            const auto p = std::find_if(d.parameters.begin(), d.parameters.end(),
+                                        [&](const MeshFilterParameterDescriptor &q) { return q.id == out.parameter; });
+            const bool isBool = p != d.parameters.end() && p->type == MeshFilterParameterType::Bool;
+            if (p == d.parameters.end() || (p->type != MeshFilterParameterType::Enum && !isBool)) {
+                problems << QStringLiteral("scalarOutputs %1 follows '%2', which is no enum or bool parameter").arg(key, out.parameter);
+                continue;
+            }
+            QStringList options;
+            if (isBool)
+                options << QStringLiteral("false") << QStringLiteral("true");
+            for (const MeshFilterEnumOption &o : p->enumOptions)
+                options << o.id;
+            QStringList named = out.names.keys();
+            options.sort();
+            named.sort();
+            if (options != named) {
+                problems << QStringLiteral("scalarOutputs %1 names {%2}, but '%3' has the options {%4}")
+                                .arg(key, named.join(QStringLiteral(", ")), out.parameter, options.join(QStringLiteral(", ")));
+            }
+            // @current: that option writes nothing to this element.
+            for (auto n = out.names.constBegin(); n != out.names.constEnd(); ++n) {
+                if (n.value() != QLatin1String("@current"))
+                    checkName(QStringLiteral("%1/%2").arg(key, n.key()), n.value());
+            }
+            continue;
+        }
+        if (out.name.startsWith(QLatin1String("@parameter:"))) {
+            const QString id = out.name.mid(int(qstrlen("@parameter:")));
+            const auto p = std::find_if(d.parameters.begin(), d.parameters.end(),
+                                        [&](const MeshFilterParameterDescriptor &q) { return q.id == id; });
+            if (p == d.parameters.end() || p->type != MeshFilterParameterType::String)
+                problems << QStringLiteral("scalarOutputs %1 is named by '%2', which is no string parameter").arg(key, id);
+            continue;
+        }
+        if (out.name.startsWith(QLatin1Char('@'))) {
+            const bool known = out.name == QLatin1String("@current") || scratch
+                || out.name == QLatin1String("@result")
+                || (out.name == QLatin1String("@vertex") && *element != MeshScalars::Element::Vertex)
+                || (out.name == QLatin1String("@face") && *element != MeshScalars::Element::Face);
+            if (!known)
+                problems << QStringLiteral("scalarOutputs %1: '%2' is no rule for this element").arg(key, out.name);
+            continue;
+        }
+        if (out.name.isEmpty())
+            problems << QStringLiteral("scalarOutputs %1 is neither a name nor a parameter table").arg(key);
+        else
+            checkName(key, out.name);
     }
 }
 
@@ -715,6 +834,56 @@ void FilterDescriptorTests::selectionFiltersDeclareWhatTheySelect()
     QVERIFY2(offenders.isEmpty(),
              qPrintable(QStringLiteral("selection filters declaring no selection code: %1")
                             .arg(offenders.join(QStringLiteral("; ")))));
+}
+
+// A filter that writes a scalar (VQ, FQ, EQ) says what it is called, so that the framework does
+// not fall back on the filter's id (docs/design/proposals/scalar_fields.md, section 4).
+void FilterDescriptorTests::scalarWritersNameWhatTheyWrite()
+{
+    static const std::array<std::pair<const char *, const char *>, 3> kCodes { {
+        { "VQ", "vertex" }, { "FQ", "face" }, { "EQ", "edge" },
+    } };
+
+    QStringList offenders;
+    int writers = 0;
+    for (const auto &info : m_infos) {
+        const MeshFilterDescriptor &d = info.descriptor;
+        QStringList unnamed;
+        bool writes = false;
+        for (const auto &[code, key] : kCodes) {
+            if (!d.outputModifies.contains(QLatin1String(code)))
+                continue;
+            writes = true;
+            if (!d.scalarOutputs.contains(QLatin1String(key)))
+                unnamed << QLatin1String(code);
+        }
+        writers += writes ? 1 : 0;
+        if (!unnamed.isEmpty())
+            offenders << QStringLiteral("%1 (%2 without scalarOutputs)").arg(d.id, unnamed.join(QLatin1Char(',')));
+    }
+
+    QVERIFY2(writers > 40, qPrintable(QStringLiteral("only %1 scalar writers found").arg(writers)));
+    QVERIFY2(offenders.isEmpty(), qPrintable(offenders.join(QStringLiteral("; "))));
+}
+
+// A scalar is bound in expressions under its name, so no scalar may take a name an expression
+// already defines (MeshScalars::isValidName). The list behind that is MeshScalars'; the
+// variables are whatever the plugins' DefineVar calls define. A variable added to an expression
+// context and not to the list would let a scalar of that name shadow it, or be shadowed.
+void FilterDescriptorTests::expressionVariablesCannotNameAScalar()
+{
+    static const QRegularExpression defineVar(QStringLiteral(R"re(DefineVar\(\s*"(\w+)")re"));
+    QSet<QString> variables;
+    for (auto it = defineVar.globalMatch(m_pluginSources); it.hasNext();)
+        variables.insert(it.next().captured(1));
+    QVERIFY2(variables.size() > 50, qPrintable(QStringLiteral("only %1 variables found").arg(variables.size())));
+    QStringList unlisted;
+    for (const QString &variable : std::as_const(variables))
+        if (!MeshScalars::isExpressionVariable(variable) || MeshScalars::isValidName(variable))
+            unlisted << variable;
+    unlisted.sort();
+    QVERIFY2(unlisted.isEmpty(), qPrintable(QStringLiteral("not in MeshScalars::isExpressionVariable: ")
+                                            + unlisted.join(QStringLiteral(", "))));
 }
 
 // "Only selected faces/vertices/edges" is one framework parameter, injected from the

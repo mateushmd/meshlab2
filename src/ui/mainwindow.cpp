@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include "aboutdialog.h"
+#include "buildinfo.h"
 #include "filterpluginsinfodialog.h"
 #include "filterparam.h"
 #include "document.h"
@@ -78,10 +79,14 @@
 #include <QDateTime>
 
 #include "colormap.h"
+#include "environmentmap.h"
 #include "preferences.h"
 #include "systeminfo.h"
 #include "preferencesdialog.h"
 #include "processmemoryinfo.h"
+#include "updatecheck.h"
+
+#include <QDesktopServices>
 
 #include <QSettings>
 #include <QSet>
@@ -359,7 +364,7 @@ MainWindow::~MainWindow() = default;
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("MeshLab " MESHLAB2_DISPLAY_VERSION));
+    setWindowTitle(QStringLiteral("MeshLab ") + MeshLab2BuildInfo::displayVersion());
     setAcceptDrops(true);
     if (QScreen *screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -725,7 +730,8 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_renderWidgets.isEmpty())
             return {};
         RenderWidget *v = m_renderWidgets.constFirst();
-        return { v->trackballCenter(), v->cameraEyePosition(), v->cameraViewDirection() };
+        return { v->trackballCenter(), v->cameraEyePosition(), v->cameraViewDirection(),
+                 v->renderSettings().environmentOrientation };
     });
     // The current view's camera, the view a filter's camera result goes back to.
     m_filterPanel->setCameraStateProvider([this]() -> QString {
@@ -925,6 +931,12 @@ MainWindow::MainWindow(QWidget *parent)
             issue.message,
             Document::LogSource::Application,
             issue.bundled ? Document::LogLevel::Error : Document::LogLevel::Warning);
+    }
+    for (const EnvironmentLoadIssue &issue : EnvironmentRegistry::instance().takeLoadIssues()) {
+        m_doc->writeLog(
+            issue.message,
+            Document::LogSource::Application,
+            issue.shipped ? Document::LogLevel::Error : Document::LogLevel::Warning);
     }
 
     refreshUndoHistoryPanel();
@@ -1335,6 +1347,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_doc, &Document::meshVisibilityChanged, this, [this](int index, bool visible) {
         if (m_syncingVisibilityProxy)
             return;
+        // A newly loaded project layer starts with its saved visibility in each view.
+        if (m_doc->isBulkLoading()) {
+            for (RenderWidget *view : std::as_const(m_renderWidgets))
+                view->setMeshVisible(index, visible);
+            return;
+        }
         RenderWidget *view = currentRenderWidget();
         if (!view)
             return;
@@ -1545,6 +1563,12 @@ MainWindow::MainWindow(QWidget *parent)
                 view->toggleHelpOverlayVisible();
         });
     helpMenu->addSeparator();
+    // Always offered, in every build: the automatic check is the part a non-release
+    // build does without, not the ability to ask.
+    helpMenu->addAction(tr("Check for &Updates..."), this, [this]() {
+        if (m_updateCheck)
+            m_updateCheck->checkNow();
+    });
     helpMenu->addAction(tr("&About"), this, &MainWindow::showAbout);
 
     // Ctrl+F steps aside while something editable has focus, and the camera's Ctrl+C and
@@ -1558,6 +1582,84 @@ MainWindow::MainWindow(QWidget *parent)
     m_recentMeshes = settings.value(QStringLiteral("recentMeshes")).toStringList();
     sanitizeRecentMeshes();
     refreshRecentMeshesMenu();
+
+    setUpUpdateCheck();
+}
+
+// The update check and the single place it shows: a line in the status bar, never a
+// dialog that takes the focus away from what you were doing. What the request carries,
+// and why it carries no more than that, is in updatecheck.h.
+void MainWindow::setUpUpdateCheck()
+{
+    m_updateCheck = new UpdateCheck(MeshLab2BuildInfo::displayVersion(), this);
+
+    m_updateNotice = new QLabel(statusBar());
+    m_updateNotice->setTextFormat(Qt::RichText);
+    m_updateNotice->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    m_updateNotice->hide();
+    statusBar()->addPermanentWidget(m_updateNotice, 0);
+
+    // Both actions are in the text itself, so the notice needs no state of its own: the
+    // address is the one parseRelease() vouched for, and skipping names its own version.
+    connect(m_updateNotice, &QLabel::linkActivated, this, [this](const QString &link) {
+        if (link.startsWith(QLatin1String("skip:")))
+            UpdateCheck::skipVersion(link.mid(5));
+        else
+            QDesktopServices::openUrl(QUrl(link));
+        m_updateNotice->hide();
+    });
+
+    connect(
+        m_updateCheck,
+        &UpdateCheck::updateFound,
+        this,
+        [this](const UpdateRelease &release, bool explicitCheck) {
+            // Escaped although parseRelease() has already vetted both: this is rich
+            // text, so an answer off the network must not be able to put markup in the
+            // status bar. QLabel unescapes the href again before linkActivated, so the
+            // handler still sees the address itself.
+            m_updateNotice->setText(
+                tr("MeshLab %1 is available \u2014 <a href=\"%2\">what's new</a> \u00B7 "
+                   "<a href=\"skip:%3\">skip</a>")
+                    .arg(release.version.toHtmlEscaped(),
+                         release.pageUrl.toHtmlEscaped(),
+                         release.version.toHtmlEscaped()));
+            m_updateNotice->show();
+            if (!explicitCheck)
+                return;
+            // Asked in as many words, so answer in as many words.
+            const auto answer = QMessageBox::information(
+                this,
+                tr("Check for Updates"),
+                tr("MeshLab %1 is available. You are running %2.")
+                    .arg(release.version, MeshLab2BuildInfo::displayVersion()),
+                QMessageBox::Open | QMessageBox::Close,
+                QMessageBox::Open);
+            if (answer == QMessageBox::Open)
+                QDesktopServices::openUrl(QUrl(release.pageUrl));
+        });
+
+    connect(m_updateCheck, &UpdateCheck::upToDate, this, [this](const UpdateRelease &release) {
+        QMessageBox::information(
+            this,
+            tr("Check for Updates"),
+            tr("MeshLab %1 is the latest release. You are running %2.")
+                .arg(release.version, MeshLab2BuildInfo::displayVersion()));
+    });
+
+    connect(m_updateCheck, &UpdateCheck::failed, this, [this](const QString &message) {
+        QMessageBox::warning(
+            this,
+            tr("Check for Updates"),
+            tr("Could not check for updates.\n\n%1").arg(message));
+    });
+
+#ifdef MESHLAB2_RELEASE_BUILD
+    // A few seconds after the window is up, so the check never competes with showing it
+    // or with a document named on the command line.
+    if (Preferences::instance().boolValue(QStringLiteral("update.checkAutomatically")))
+        QTimer::singleShot(5000, m_updateCheck, &UpdateCheck::checkInBackground);
+#endif
 }
 
 // Ctrl+F opens the Filter Browser from anywhere in the application, which means it also
@@ -2201,14 +2303,15 @@ void MainWindow::openFile()
             .arg(listed.join(QStringLiteral("\n"))));
 }
 
-// The file patterns of the formats that hold a scene of layers (MeshIOPlugin::holdsScenes),
-// one filter entry each, for Import Layers and Export Visible Layers.
-static QStringList sceneFileFilters(const Document &doc)
+// The file patterns of the formats that are read as a scene of layers (MeshIOPlugin::holdsScenes),
+// for Import Layers, or written as one (savesScenes), for Export Visible Layers; one filter entry each.
+static QStringList sceneFileFilters(const Document &doc, bool forSaving)
 {
     QStringList filters;
     for (const Document::ImportPluginInfo &info : doc.importPluginInfos())
         for (const QString &extension : info.extensions)
-            if (doc.holdsScenes(QStringLiteral("scene.") + extension))
+            if (forSaving ? doc.savesScenes(QStringLiteral("scene.") + extension)
+                          : doc.holdsScenes(QStringLiteral("scene.") + extension))
                 filters << QStringLiteral("%1 (*.%2)").arg(extension.toUpper(), extension);
     return filters;
 }
@@ -2216,7 +2319,7 @@ static QStringList sceneFileFilters(const Document &doc)
 // Each mesh, point cloud and polyline of a scene file as a layer of its own.
 void MainWindow::importLayers()
 {
-    const QStringList filters = sceneFileFilters(*m_doc);
+    const QStringList filters = sceneFileFilters(*m_doc, false);
     if (filters.isEmpty())
         return;
     QStringList patterns;
@@ -2239,7 +2342,7 @@ void MainWindow::importLayers()
 // The visible layers into one scene file, each with its matrix and label.
 void MainWindow::exportVisibleLayers()
 {
-    const QStringList filters = sceneFileFilters(*m_doc);
+    const QStringList filters = sceneFileFilters(*m_doc, true);
     if (filters.isEmpty() || m_doc->meshCount() == 0)
         return;
     QString selected;
@@ -2938,7 +3041,9 @@ void MainWindow::saveSnapshotPng()
     QString captureError;
     CameraShot shot;
     QString cameraJson;
-    const QImage snapshot = dialog.capture(dialog.snapshotSize(), &captureError, &shot, &cameraJson);
+    SnapshotDepth depth;
+    const QImage snapshot = dialog.capture(dialog.snapshotSize(), &captureError, &shot, &cameraJson,
+                                           dialog.exportDepth() ? &depth : nullptr);
     if (snapshot.isNull()) {
         const QString msg = tr("Failed to capture snapshot: %1").arg(captureError);
         statusBar()->showMessage(msg, 3500);
@@ -2957,7 +3062,17 @@ void MainWindow::saveSnapshotPng()
             m_doc->writeLog(msg, Document::LogSource::Application);
             return;
         }
-        const QString msg = tr("Snapshot saved to %1").arg(targetPath);
+        if (dialog.exportDepth() && !dialog.saveDepth(depth, cameraJson, &captureError)) {
+            const QString msg = tr("Color snapshot saved, but geometry export failed: %1").arg(captureError);
+            statusBar()->showMessage(msg, 4500);
+            m_doc->writeLog(msg, Document::LogSource::Application);
+            return;
+        }
+        const QString msg = dialog.exportNormals()
+            ? tr("Snapshot, depth, normals and mask saved alongside %1").arg(targetPath)
+            : dialog.exportDepth()
+                ? tr("Snapshot, depth and mask saved alongside %1").arg(targetPath)
+                : tr("Snapshot saved to %1").arg(targetPath);
         statusBar()->showMessage(msg, 3000);
         m_doc->writeLog(msg, Document::LogSource::Application);
     }

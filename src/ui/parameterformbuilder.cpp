@@ -59,9 +59,13 @@ void updateColorButtonStyle(QWidget *button, const QColor &color)
 class AbsPercEditor : public QWidget
 {
 public:
+    // minValue..maxValue is the span the percentage maps over; absMin..absMax what the
+    // absolute value may take, wider when a bound only describes the mesh.
     explicit AbsPercEditor(
         double minValue,
         double maxValue,
+        double absMin,
+        double absMax,
         int decimals,
         QWidget *parent = nullptr)
         : QWidget(parent)
@@ -73,7 +77,7 @@ public:
         layout->setSpacing(4);
 
         m_absSpin = new QDoubleSpinBox(this);
-        m_absSpin->setRange(minValue, maxValue);
+        m_absSpin->setRange(absMin, absMax);
         m_absSpin->setDecimals(std::clamp(decimals, 0, 10));
         m_absSpin->setAlignment(Qt::AlignRight);
         m_absSpin->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -86,7 +90,8 @@ public:
         setUnit(LengthUnit::Unknown);
 
         m_percentSpin = new QDoubleSpinBox(this);
-        m_percentSpin->setRange(-200.0, 200.0);
+        const bool open = absMin < minValue || absMax > maxValue;
+        m_percentSpin->setRange(open ? -1e6 : -200.0, open ? 1e6 : 200.0);
         m_percentSpin->setDecimals(3);
         m_percentSpin->setSingleStep(0.5);
         m_percentSpin->setAlignment(Qt::AlignRight);
@@ -643,7 +648,7 @@ class Point3fEditor : public QWidget
 {
 public:
     explicit Point3fEditor(
-        const QString &role, // "point" or "direction"
+        const QString &role, // "point", "direction", "axis" or "rotation"
         Document *doc,
         std::function<ParameterFormBuilder::ViewContext()> viewContextProvider,
         QWidget *parent = nullptr)
@@ -721,6 +726,7 @@ public:
             { QStringLiteral("bboxCenter"), QT_TR_NOOP("Mesh BBox Center") },
             { QStringLiteral("viewDirection"), QT_TR_NOOP("View Direction") },
             { QStringLiteral("origin"), QT_TR_NOOP("Origin") },
+            { QStringLiteral("viewEnvironment"), QT_TR_NOOP("View's Environment") },
         };
         const auto it = kTokenLabels.constFind(token);
         if (it == kTokenLabels.constEnd())
@@ -800,6 +806,10 @@ private:
             m_presets.push_back({ QObject::tr("Y Axis"), QVector3D(0, 1, 0), false });
             m_presets.push_back({ QObject::tr("Z Axis"), QVector3D(0, 0, 1), false });
             m_presets.push_back({ QObject::tr("View Direction"),  {}, true });
+        } else if (m_role == QStringLiteral("rotation")) {
+            // A rotation vector: the axis, its length the angle in degrees
+            m_presets.push_back({ QObject::tr("None"), QVector3D(0, 0, 0), false });
+            m_presets.push_back({ QObject::tr("View's Environment"), {}, true });
         } else if (m_role == QStringLiteral("direction")) {
             m_presets.push_back({ QObject::tr("+X Axis"),  QVector3D( 1, 0, 0), false });
             m_presets.push_back({ QObject::tr("-X Axis"),  QVector3D(-1, 0, 0), false });
@@ -868,7 +878,15 @@ private:
             && m_doc->currentMeshIndex() >= 0
             && m_doc->currentMeshIndex() < m_doc->meshCount();
 
-        if (m_role == QStringLiteral("direction") || m_role == QStringLiteral("axis")) {
+        if (m_role == QStringLiteral("rotation")) {
+            if (p.label == QObject::tr("View's Environment") && m_viewContextProvider) {
+                float x = 0.0f, y = 0.0f, z = 0.0f, degrees = 0.0f;
+                m_viewContextProvider().environmentOrientation.normalized().getAxisAndAngle(
+                    &x, &y, &z, &degrees);
+                setSpinsQuiet(QVector3D(x, y, z).normalized() * degrees);
+                return;
+            }
+        } else if (m_role == QStringLiteral("direction") || m_role == QStringLiteral("axis")) {
             if (p.label == QObject::tr("View Direction") && m_viewContextProvider) {
                 setSpinsQuiet(m_viewContextProvider().viewDirection);
                 return;
@@ -940,7 +958,7 @@ QString defaultValueText(const MeshFilterParameterDescriptor &param)
     case MeshFilterParameterType::Bool:
         return param.defaultValue.toBool() ? QObject::tr("on") : QObject::tr("off");
     case MeshFilterParameterType::Enum:
-        for (const MeshFilterEnumOption &option : param.enumOptions) {
+        for (const MeshFilterEnumOption &option : resolvedEnumOptions(param)) {
             if (option.id == param.defaultValue.toString())
                 return option.label;
         }
@@ -1135,8 +1153,8 @@ QWidget *ParameterFormBuilder::createEditor(const MeshFilterParameterDescriptor 
     }
     case MeshFilterParameterType::Int: {
         auto *w = new QSpinBox(m_parentWidget);
-        const int minV = param.minValue.isValid() ? param.minValue.toInt() : std::numeric_limits<int>::lowest();
-        const int maxV = param.maxValue.isValid() ? param.maxValue.toInt() : std::numeric_limits<int>::max();
+        const int minV = param.hardMin().isValid() ? param.hardMin().toInt() : std::numeric_limits<int>::lowest();
+        const int maxV = param.hardMax().isValid() ? param.hardMax().toInt() : std::numeric_limits<int>::max();
         w->setRange(minV, maxV);
         w->setValue(param.defaultValue.isValid() ? param.defaultValue.toInt() : 0);
         return w;
@@ -1181,8 +1199,8 @@ QWidget *ParameterFormBuilder::createEditor(const MeshFilterParameterDescriptor 
     }
     case MeshFilterParameterType::Double: {
         auto *w = new QDoubleSpinBox(m_parentWidget);
-        const double minV = param.minValue.isValid() ? param.minValue.toDouble() : -1e12;
-        const double maxV = param.maxValue.isValid() ? param.maxValue.toDouble() : 1e12;
+        const double minV = param.hardMin().isValid() ? param.hardMin().toDouble() : -1e12;
+        const double maxV = param.hardMax().isValid() ? param.hardMax().toDouble() : 1e12;
         w->setRange(minV, maxV);
         w->setDecimals(std::clamp(param.decimals, 0, 10));
         w->setValue(param.defaultValue.isValid() ? param.defaultValue.toDouble() : 0.0);
@@ -1191,7 +1209,10 @@ QWidget *ParameterFormBuilder::createEditor(const MeshFilterParameterDescriptor 
     case MeshFilterParameterType::AbsPerc: {
         const double minV = param.minValue.isValid() ? param.minValue.toDouble() : 0.0;
         const double maxV = param.maxValue.isValid() ? param.maxValue.toDouble() : 1.0;
-        auto *w = new AbsPercEditor(minV, maxV, param.decimals, m_parentWidget);
+        auto *w = new AbsPercEditor(minV, maxV,
+                                    param.minFromMesh ? -1e12 : minV,
+                                    param.maxFromMesh ? 1e12 : maxV,
+                                    param.decimals, m_parentWidget);
         w->setAbsoluteValue(param.defaultValue.isValid() ? param.defaultValue.toDouble() : minV);
         if (doc) {
             w->setUnit(doc->unit());
@@ -1233,7 +1254,7 @@ QWidget *ParameterFormBuilder::createEditor(const MeshFilterParameterDescriptor 
     }
     case MeshFilterParameterType::Enum: {
         auto *w = new QComboBox(m_parentWidget);
-        for (const auto &opt : param.enumOptions)
+        for (const auto &opt : resolvedEnumOptions(param))
             w->addItem(opt.label, opt.id);
         const QString defaultId = param.defaultValue.toString();
         if (!defaultId.isEmpty()) {
@@ -1557,7 +1578,7 @@ bool ParameterFormBuilder::matchesFilter(const Binding &binding) const
         return true;
     const MeshFilterParameterDescriptor &d = binding.descriptor;
     QStringList haystack{ d.label, d.helpMarkdown, groupDisplayName(d.group) };
-    for (const MeshFilterEnumOption &option : d.enumOptions)
+    for (const MeshFilterEnumOption &option : resolvedEnumOptions(d))
         haystack << option.label;
     const QString text = haystack.join(QLatin1Char('\n'));
     return std::all_of(m_filterWords.cbegin(), m_filterWords.cend(), [&text](const QString &word) {
@@ -1647,6 +1668,15 @@ bool ParameterFormBuilder::evaluateEnabledWhen(const QString &expression) const
     QString id = expression.trimmed();
     if (id.isEmpty())
         return true;
+    // `enum=a|b`: enabled while the enum holds one of the options named
+    const int equals = id.indexOf(QLatin1Char('='));
+    if (equals > 0) {
+        const Binding *gate = bindingById(id.left(equals).trimmed());
+        if (!gate || gate->descriptor.type != MeshFilterParameterType::Enum)
+            return true;
+        const QStringList wanted = id.mid(equals + 1).split(QLatin1Char('|'), Qt::SkipEmptyParts);
+        return wanted.contains(readValue(*gate).toString());
+    }
     bool negate = false;
     if (id.startsWith(QLatin1Char('!'))) {
         negate = true;

@@ -22,6 +22,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <map>
 #include <unordered_map>
@@ -45,6 +46,14 @@ struct PeerViewCamera {
     QSize viewportSize;
     float nearDist = 0.0f;
     float farDist = 0.0f;
+};
+
+// A single geometry capture. Rows run from the top left and depth is
+// -view-space Z in model units. The mask is 255 on geometry and 0 elsewhere.
+struct SnapshotDepth {
+    std::vector<float> values;
+    std::vector<float> normals; // Optional, interleaved signed view-space XYZ.
+    QImage mask;
 };
 
 class RenderWidget : public QRhiWidget
@@ -170,9 +179,12 @@ public:
     CameraShot cameraShotForViewport(const QSize &pixelSize) const;
     // Offscreen render — blocks until one frame is ready, then grabs the framebuffer.
     // Set transparentBackground=true to clear the color buffer to (0,0,0,0).
+    bool canCaptureSnapshotDepth() const;
     QImage renderOffscreenToImage(const QSize &pixelSize,
                                    bool transparentBackground = false,
-                                   QString *errorMessage = nullptr);
+                                   QString *errorMessage = nullptr,
+                                   SnapshotDepth *depth = nullptr,
+                                   bool includeNormals = false);
     void setPeerViewCameraProvider(std::function<std::vector<PeerViewCamera>()> provider);
     bool showViewFrustumsEnabled() const { return m_renderSettings.showViewCameras; }
     float nearClipDistance() const { return m_trackball.nearClipPlaneDistance(); }
@@ -439,8 +451,15 @@ struct SceneRasterProjectedDrawItem {
     void layoutOverlayButtons();
     // Move the camera onto the given world axis, keeping center and distance.
     void snapCameraToAxis(const QVector3D &axis);
-    // The light gizmo for the current light, lit under the current layer's back-lighting mode.
+    // The light gizmo for the current light, lit under the current layer's back-lighting mode,
+    // or, while the drag turns the environment, the environment as a mirror ball.
     void showLightGizmo();
+    // The view-space rotation a light drag by `delta` pixels applies: the widget as a trackball
+    // of radius min(w, h) / 2, the turned thing following the cursor.
+    QQuaternion lightDragRotation(const QPointF &delta) const;
+    // Whether a Ctrl+Shift drag turns the environment rather than the headlight: when the current
+    // layer is drawn with the PBR material, which the environment lights. Alt swaps the two.
+    bool lightDragTurnsEnvironment(Qt::KeyboardModifiers modifiers) const;
     void beginGizmoOrbit(const QPointF &pos);
     void updateGizmoOrbit(const QPointF &pos);
     void endGizmoOrbit();
@@ -468,6 +487,10 @@ struct SceneRasterProjectedDrawItem {
         const QMatrix4x4 &view,
         const QRect &viewportRect);
     void updateQualityHistogramOverlay();
+    // The fixed color map range belongs to the scalar it was set for, by name: when the
+    // scalar the histogram shows becomes another, by Set Current Scalar or by another layer
+    // becoming current, the range set for that one comes back, or the sampled range.
+    void syncFixedRangeToScalarName();
     // Whether the quality histogram claims real space on the right of the view (rather than
     // floating over it): only in Scene3D, and only once there is a current mesh for it to
     // describe -- matching updateQualityHistogramOverlay()'s own conditions for showing
@@ -653,9 +676,13 @@ struct SceneRasterProjectedDrawItem {
     void renderRadianceScalingPrepass(
         QRhiCommandBuffer *cb,
         const std::vector<RenderFramePlan> &plans);
+    void renderGeometryPrepass(QRhiCommandBuffer *cb,
+                               const std::vector<RenderFramePlan> &plans, bool writeNormals);
+    // The opaque fills, or (transparent) those below full opacity, drawn after them.
     void renderSceneFillPass(
         QRhiCommandBuffer *cb,
-        const RenderFramePlan &plan);
+        const RenderFramePlan &plan,
+        bool transparent);
     void renderSceneRasterBackplates(
         QRhiCommandBuffer *cb,
         const RenderFramePlan &plan);
@@ -669,7 +696,8 @@ struct SceneRasterProjectedDrawItem {
         QRhiGraphicsPipeline *pipeline,
         const PerMeshRenderSettings &settings,
         QRhiShaderResourceBindings *srb,
-        bool points = false);
+        bool points = false,
+        bool writeNormals = false);
     void renderSceneBufferItems(
         QRhiCommandBuffer *cb,
         const RenderFramePlan &plan,
@@ -700,7 +728,9 @@ struct SceneRasterProjectedDrawItem {
     void onLayersChanged(bool refitUv);
     int fillGpuVariantIndexForSettings(const PerMeshRenderSettings &settings) const;
     int pointGpuVariantIndexForSettings(const PerMeshRenderSettings &settings) const;
-    QRhiGraphicsPipeline *fillPipelineForSettings(const PerMeshRenderSettings &settings);
+    // farSideOnly culls the front faces instead: the first of the two draws of a blended fill.
+    QRhiGraphicsPipeline *fillPipelineForSettings(
+        const PerMeshRenderSettings &settings, bool farSideOnly = false);
     QRhiGraphicsPipeline *wirePipelineForSettings(const PerMeshRenderSettings &settings);
     QRhiGraphicsPipeline *edgesPipelineForSettings(const PerMeshRenderSettings &settings);
     QRhiGraphicsPipeline *fatEdgesPipelineForSettings(const PerMeshRenderSettings &settings);
@@ -748,6 +778,28 @@ struct SceneRasterProjectedDrawItem {
     void processCurrentMeshMask(QRhiCommandBuffer *cb, const QSize &pixelSize);
     void drawCurrentMeshDebugView(QRhiCommandBuffer *cb, const QSize &pixelSize);
     void drawCurrentMeshOutline(QRhiCommandBuffer *cb, const QSize &pixelSize);
+    // Writes the frame's environment lighting (binding 6) and, when a PBR fill is drawn and the
+    // selected map changed, uploads the map's lighting into the cube map.
+    void updateEnvironmentLighting(QRhiResourceUpdateBatch *updates, const QMatrix4x4 &view, bool pbrDrawn);
+    // The rotation part of a view matrix, from the scene's frame to view space, its scale and
+    // translation dropped.
+    static QQuaternion viewRotation(const QMatrix4x4 &view);
+    // From view space to the environment map's frame: the inverse of `view`'s rotation alone
+    // (the map is infinitely far, and fixed to the scene), then of environmentOrientation.
+    QMatrix4x4 viewToEnvironment(const QMatrix4x4 &view) const;
+    // Loads the selected environment map into m_environmentTexture if it is not there already;
+    // false when there is no usable map, and the background falls back to the gradient.
+    bool ensureEnvironmentTexture(QRhiResourceUpdateBatch *updates);
+    void releaseEnvironmentTexture();
+    // Points the backdrop's bindings at the environment texture, or at a placeholder.
+    bool updateSceneBackgroundBindings();
+    // Fills one backdrop record: the gradient's colours, and for an environment background
+    // the ray mapping of `plan` drawn over `drawnRect` (target pixels, y down).
+    void writeBackdropRecord(
+        float *record,
+        const RenderFramePlan *plan,
+        const QRect &drawnRect,
+        bool environment) const;
     void prepareToolDepthCuedLines(
         QRhiResourceUpdateBatch *&updates,
         const QMatrix4x4 &mvp,
@@ -884,9 +936,30 @@ struct SceneRasterProjectedDrawItem {
     int m_qualityColorMapTextureIsolineCount = 0;
     DynamicUbufAllocator m_mainUbufAllocator;
     std::unique_ptr<QRhiShaderResourceBindings> m_srb;
+    // One record per backdrop draw, at dynamic offsets: the view's (shared by its tiles), then
+    // each loupe's, up to kBackdropLoupeRecords; see writeBackdropRecord().
     std::unique_ptr<QRhiBuffer> m_sceneBackgroundUbuf;
     std::unique_ptr<QRhiShaderResourceBindings> m_sceneBackgroundSrb;
     std::unique_ptr<QRhiGraphicsPipeline> m_sceneBackgroundPipeline;
+    // The environment map behind the scene, equirectangular, mipmapped for the blurred
+    // background. Loaded when an environment background is first drawn, dropped when the
+    // background goes back to the gradient.
+    std::unique_ptr<QRhiTexture> m_environmentTexture;
+    std::unique_ptr<QRhiSampler> m_environmentSampler;
+    QString m_environmentTexturePath;
+    // A map that failed to load is not retried every frame.
+    QString m_environmentFailedPath;
+    // What the PBR material is lit by: the selected map's pre-filtered cube map and its SH
+    // irradiance (EnvironmentRegistry::lighting), or a neutral gray when there is no map. The
+    // texture is made once and only its contents change, so the bindings that hold it stay valid.
+    std::unique_ptr<QRhiBuffer> m_environmentLightUbuf;
+    std::unique_ptr<QRhiTexture> m_environmentCube;
+    std::unique_ptr<QRhiSampler> m_environmentCubeSampler;
+    // The map the cube holds; empty for the neutral gray, null until anything is uploaded.
+    std::optional<QString> m_environmentCubePath;
+    std::array<std::array<float, 3>, 9> m_environmentSh {};
+    // A map whose lighting could not be computed is not tried again every frame.
+    QString m_environmentLightingFailedPath;
     std::unique_ptr<QRhiBuffer> m_rasterBackplateUbuf;
     std::unique_ptr<QRhiShaderResourceBindings> m_rasterBackplateFallbackSrb;
     std::unique_ptr<QRhiGraphicsPipeline> m_rasterBackplatePipeline;
@@ -976,7 +1049,10 @@ struct SceneRasterProjectedDrawItem {
     std::unique_ptr<QRhiGraphicsPipeline> m_toolLineVisiblePipeline;
     int m_toolLineVertexCount = 0;
     // Radiance Scaling gradient buffer (pass 1 pre-pass)
-    std::unique_ptr<QRhiTexture> m_rsGradTexture;          // RGBA32F (gx,gy,logZ,1)
+    // Set only during the synchronous QRhiWidget::grabFramebuffer call.
+    QRhiReadbackResult *m_snapshotDepthReadback = nullptr;
+    bool m_snapshotNormals = false;
+    std::unique_ptr<QRhiTexture> m_rsGradTexture;          // RGBA32F (gx,gy,logZ,linearZ)
     std::unique_ptr<QRhiRenderBuffer> m_rsGradDepth;
     std::unique_ptr<QRhiTextureRenderTarget> m_rsGradRt;
     std::unique_ptr<QRhiRenderPassDescriptor> m_rsGradRp;
@@ -1061,6 +1137,7 @@ struct SceneRasterProjectedDrawItem {
     // Headlight rotation state
     QQuaternion m_lightRotation;     // rotates view-space (0,0,1) to current light dir
     bool m_lightDragActive = false;
+    bool m_environmentDragActive = false;   // the same drag, turning the environment
     QPointF m_lightDragLastPos;
     bool m_clipPlaneDragActive = false;
     QPointF m_clipPlaneDragLastPos;
@@ -1137,6 +1214,15 @@ struct SceneRasterProjectedDrawItem {
         RenderQualityRange range;
     };
     mutable std::map<std::pair<std::uint64_t, QualityElement>, SampledQualityRange> m_sampledQualityRanges;
+    // syncFixedRangeToScalarName's state: the scalar the settings' fixed range is for, and the
+    // fixed range of each scalar it was set for before.
+    struct ScalarFixedRange {
+        bool fixed = false;
+        float minV = 0.0f;
+        float maxV = 1.0f;
+    };
+    QString m_fixedRangeScalarName;
+    std::map<QString, ScalarFixedRange> m_fixedRangesByScalar;
     // Cached decorator counts for the current mesh (recomputed on geometry change).
     struct DecoratorCounts {
         bool valid = false;

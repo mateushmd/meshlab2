@@ -2,6 +2,7 @@
 
 #include "document.h"
 #include "meshfilterpluginmanager.h"
+#include "meshscalars.h"
 #include "textureassociationutils.h"
 #include "viewpointoccluder.h"
 #include "viewtrackball.h"
@@ -28,6 +29,7 @@
 #include <vcg/complex/algorithms/update/normal.h>
 #include <vcg/complex/algorithms/update/selection.h>
 #include <vcg/complex/algorithms/update/topology.h>
+#include <vcg/space/clip_half_space.h>
 #include <vcg/space/intersection2.h>
 #include <vcg/math/base.h>
 #include <vcg/space/colorspace.h>
@@ -428,16 +430,12 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
             const auto add = [](const QVector4D &c) {
                 outline.push_back(vcg::Point2d((c.x() / c.w()) * 0.5 + 0.5, (c.y() / c.w()) * 0.5 + 0.5));
             };
-            // Sutherland-Hodgman against the one plane. A segment is walked as a closed
-            // outline of two whose second side is the first reversed, so it crosses once.
-            for (int k = 0; k < n; ++k) {
-                const QVector4D &a = clip[k];
-                const QVector4D &b = clip[(k + 1) % n];
-                if (a.w() > kNearW)
-                    add(a);
-                if ((a.w() > kNearW) != (b.w() > kNearW) && (n > 2 || k == 0))
-                    add(a + (b - a) * ((kNearW - a.w()) / (b.w() - a.w())));
-            }
+            vcg::ClipOutlineByHalfSpace(
+                clip, n, vcg::HalfSpaceBoundary::Open, vcg::ClosingEdgeOrder::AfterLast,
+                [](const QVector4D &v) { return v.w() - kNearW; },
+                [](const QVector4D &a, const QVector4D &b, float, float) {
+                    return a + (b - a) * ((kNearW - a.w()) / (b.w() - a.w()));
+                }, add);
             if (outline.empty())
                 return false;
             // The region's box rejects most elements before the exact test, which would
@@ -528,8 +526,15 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         if (expandComponents && uvIslands && !wedgeUV && !vertexUV)
             return fail(QObject::tr("Expanding to UV islands needs UVs, and '%1' has none.")
                             .arg(entry.name));
+        // On a polygon mesh the region is judged per triangle, by center or by touch, and
+        // half a quad is no face at all: what it hit is taken to whole polygons before being
+        // added or subtracted, the same way as it is grown to components. (The framework
+        // keeps every other filter's selection to whole polygons, by what the run changed:
+        // keepPolygonsWhole in meshfilterpluginmanager.cpp.) Components are whole already.
+        const bool wholePolygons = doFaces && !expandComponents && entry.polygonFaceCount >= 0;
+        const bool regroup = expandComponents || wholePolygons;
         std::vector<bool> selectionBefore;
-        if (expandComponents) {
+        if (regroup) {
             const std::size_t n = doFaces ? std::size_t(mesh.face.size())
                                           : std::size_t(mesh.vert.size());
             selectionBefore.resize(n, false);
@@ -537,8 +542,8 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                 selectionBefore[i] = doFaces ? mesh.face[i].IsS() : mesh.vert[i].IsS();
         }
         // Marking hits means selecting them, whatever the requested mode.
-        const bool subtract = !expandComponents && (mode == QStringLiteral("subtract"));
-        if (expandComponents || mode == QStringLiteral("replace")) {
+        const bool subtract = !regroup && (mode == QStringLiteral("subtract"));
+        if (regroup || mode == QStringLiteral("replace")) {
             if (doEdges) {
                 Sel::EdgeClear(mesh);
             } else if (doFaces) {
@@ -666,26 +671,31 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         }
 
         std::size_t grownComponentFaces = 0;
-        if (expandComponents) {
+        if (regroup) {
             {
                 // FF adjacency is built here rather than declared in inputPrepare: every
                 // drag would otherwise pay for it, and the ordinary case has no use for it.
                 VCGMeshFFAdjScope _ffAdj(mesh);
-                // A UV island is also bounded by the seams. Per-wedge UVs carry them, and
-                // FaceFaceFromTexCoord cuts the adjacency wherever the two sides of an edge
-                // disagree. Per-vertex UVs cannot hold a seam without splitting its
-                // vertices, which already cuts the plain adjacency there.
-                if (uvIslands && wedgeUV)
-                    vcg::tri::UpdateTopology<VCGMesh>::FaceFaceFromTexCoord(mesh);
-                else
+                if (wholePolygons) {
                     vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
-                // vcglib only grows components face-wise, so a vertex rectangle goes out
-                // through the faces it touched and comes back over all of theirs.
-                if (!doFaces)
-                    Sel::FaceFromVertexLoose(mesh);
-                grownComponentFaces = Sel::FaceConnectedFF(mesh);
-                if (!doFaces)
-                    Sel::VertexFromFaceLoose(mesh);
+                    Sel::FacePolygonExpand(mesh);
+                } else {
+                    // A UV island is also bounded by the seams. Per-wedge UVs carry them, and
+                    // FaceFaceFromTexCoord cuts the adjacency wherever the two sides of an edge
+                    // disagree. Per-vertex UVs cannot hold a seam without splitting its
+                    // vertices, which already cuts the plain adjacency there.
+                    if (uvIslands && wedgeUV)
+                        vcg::tri::UpdateTopology<VCGMesh>::FaceFaceFromTexCoord(mesh);
+                    else
+                        vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
+                    // vcglib only grows components face-wise, so a vertex rectangle goes out
+                    // through the faces it touched and comes back over all of theirs.
+                    if (!doFaces)
+                        Sel::FaceFromVertexLoose(mesh);
+                    grownComponentFaces = Sel::FaceConnectedFF(mesh);
+                    if (!doFaces)
+                        Sel::VertexFromFaceLoose(mesh);
+                }
             }
 
             // Now apply the requested composition against the snapshot.
@@ -1573,9 +1583,21 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
             vcg::tri::OutlierRemoval<VCGMesh>::SelectLoOPOutliers(mesh, kdTree, kNearest, threshold);
         if (doc.isOperationCancelRequested())
             return interruptResult();
-        // The outlierScore attribute it leaves is content the selection revision does not
-        // cover: an undo that keeps the layer would keep the attribute too.
-        doc.markMeshMaterialChanged(meshIndex, QObject::tr("Stored outlierScore on '%1'").arg(entry.name));
+        // VCGLib leaves the probability in the attribute outlierScore; it is kept as the scalar
+        // outlier_score, for Set Current Scalar or an expression to threshold again. When that
+        // scalar is current, from an earlier run, its values are replaced instead: a name is
+        // stored once.
+        {
+            using MeshScalars::Element;
+            const QString name = QStringLiteral("outlier_score");
+            const std::vector<float> scores = MeshScalars::storedValues(mesh, Element::Vertex, "outlierScore");
+            MeshScalars::removeStored(mesh, Element::Vertex, "outlierScore");
+            if (MeshScalars::currentName(entry, Element::Vertex) == name)
+                MeshScalars::setCurrentValues(mesh, Element::Vertex, scores);
+            else
+                MeshScalars::store(mesh, Element::Vertex, name.toStdString(), scores);
+        }
+        doc.markMeshScalarChanged(meshIndex, QObject::tr("Stored outlier_score on '%1'").arg(entry.name));
         return selectionResult(
             meshIndex,
             entry,

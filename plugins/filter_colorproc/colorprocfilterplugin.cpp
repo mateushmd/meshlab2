@@ -4,6 +4,7 @@
 #include "filterparam.h"
 #include "lengthunit.h"
 #include "meshfilterpluginmanager.h"
+#include "meshscalars.h"
 #include "src/render/colormap.h"
 #include "src/render/qualityrange.h"
 #include "textureassociationutils.h"
@@ -53,6 +54,8 @@ constexpr QLatin1StringView kFilterScatterPerMesh("set_random_layer_color");
 constexpr QLatin1StringView kFilterSetMeshColor("set_mesh_color");
 constexpr QLatin1StringView kFilterClampQuality("clamp_vertex_scalar");
 constexpr QLatin1StringView kFilterSaturateQuality("clamp_vertex_scalar_gradient");
+constexpr QLatin1StringView kFilterNormalizeVQuality("normalize_vertex_scalar");
+constexpr QLatin1StringView kFilterNormalizeFQuality("normalize_face_scalar");
 constexpr QLatin1StringView kFilterMapVQuality("colorize_vertices_by_scalar");
 constexpr QLatin1StringView kFilterMapFQuality("colorize_faces_by_scalar");
 constexpr QLatin1StringView kFilterMapEQuality("colorize_edges_by_scalar");
@@ -73,6 +76,9 @@ constexpr QLatin1StringView kFilterVertexToFaceQuality("transfer_scalar_from_ver
 constexpr QLatin1StringView kFilterFaceToVertexQuality("transfer_scalar_from_face_to_vertex");
 constexpr QLatin1StringView kFilterVertexToFaceCurvature("transfer_curvature_directions_from_vertex_to_face");
 constexpr QLatin1StringView kFilterFaceToVertexCurvature("transfer_curvature_directions_from_face_to_vertex");
+constexpr QLatin1StringView kFilterSetCurrentScalar("set_current_scalar");
+constexpr QLatin1StringView kFilterRenameScalar("rename_scalar");
+constexpr QLatin1StringView kFilterRemoveScalar("remove_scalar");
 
 using Mask = vcg::tri::io::Mask;
 namespace Tex = TextureAssociationUtils;
@@ -397,6 +403,65 @@ MeshFilterRunResult ColorProcFilterPlugin::runFilter(
     Document::MeshEntry &entry = *current->entry;
     VCGMesh &mesh = entry.mesh;
 
+    // The named scalars of a layer (MeshScalars): which one is current, and their names. The
+    // values do not change, so the manifests declare @current: the framework leaves the names
+    // to these filters.
+    const bool setCurrent = filterId == QString::fromLatin1(kFilterSetCurrentScalar);
+    const bool renameScalar = filterId == QString::fromLatin1(kFilterRenameScalar);
+    if (setCurrent || renameScalar || filterId == QString::fromLatin1(kFilterRemoveScalar)) {
+        const std::optional<MeshScalars::Element> element =
+            MeshScalars::parseElement(params.getEnum(QStringLiteral("element")));
+        if (!element)
+            return fail(QObject::tr("Unknown element '%1'.").arg(params.getEnum(QStringLiteral("element"))));
+        const QString kind = MeshScalars::elementLabel(*element);
+        const QString layer = meshLabel(entry, meshIndex);
+        QString name = params.getString(QStringLiteral("name")).trimmed();
+        // Rename and Remove default to the current scalar; Set Current has nothing to default to.
+        if (name.isEmpty() && !setCurrent)
+            name = MeshScalars::currentName(entry, *element);
+        if (name.isEmpty()) {
+            const QStringList names = MeshScalars::names(entry, *element);
+            return fail(names.isEmpty()
+                ? QObject::tr("'%1' has no %2 scalar.").arg(layer, kind)
+                : QObject::tr("Name the %1 scalar; '%2' has %3.").arg(kind, layer, names.join(QStringLiteral(", "))));
+        }
+        QString error;
+        QString message;
+        if (setCurrent) {
+            if (name == MeshScalars::currentName(entry, *element)) {
+                MeshFilterRunResult result = success({ QObject::tr("'%1' is already the current %2 scalar.").arg(name, kind) });
+                result.documentModified = false;
+                return result;
+            }
+            if (!MeshScalars::makeCurrent(entry, *element, name, &error))
+                return fail(error);
+            message = QObject::tr("The current %1 scalar of '%2' is now '%3'.").arg(kind, layer, name);
+        } else if (renameScalar) {
+            const QString newName = params.getString(QStringLiteral("newName")).trimmed();
+            if (!MeshScalars::rename(entry, *element, name, newName, &error))
+                return fail(error);
+            if (newName == name) {
+                MeshFilterRunResult result = success({ QObject::tr("The %1 scalar is already named '%2'.").arg(kind, name) });
+                result.documentModified = false;
+                return result;
+            }
+            message = QObject::tr("Renamed the %1 scalar '%2' of '%3' to '%4'.").arg(kind, name, layer, newName);
+        } else {
+            if (!MeshScalars::remove(entry, *element, name, &error))
+                return fail(error);
+            message = QObject::tr("Removed the %1 scalar '%2' from '%3'.").arg(kind, name, layer);
+        }
+        doc.markMeshScalarChanged(meshIndex, message);
+        if (!setCurrent)
+            return success({ message });
+        // Asking to see it: a layer drawn in another color source would show nothing new.
+        const MeshFilterVisualizationAttribute shown =
+            *element == MeshScalars::Element::Face ? MeshFilterVisualizationAttribute::FaceQuality
+            : *element == MeshScalars::Element::Edge ? MeshFilterVisualizationAttribute::EdgeQuality
+                                                     : MeshFilterVisualizationAttribute::VertexQuality;
+        return qualitySuccess(meshIndex, shown, { message });
+    }
+
     if (filterId == QString::fromLatin1(kFilterFilling)) {
         vcg::tri::UpdateColor<VCGMesh>::PerVertexConstant(
             mesh,
@@ -609,6 +674,43 @@ MeshFilterRunResult ColorProcFilterPlugin::runFilter(
         return qualitySuccess(meshIndex, MeshFilterVisualizationAttribute::VertexQuality);
     }
 
+    if (filterId == QString::fromLatin1(kFilterNormalizeVQuality)
+        || filterId == QString::fromLatin1(kFilterNormalizeFQuality)) {
+        const bool faces = filterId == QString::fromLatin1(kFilterNormalizeFQuality);
+        const QString elements = faces ? QObject::tr("face") : QObject::tr("vertex");
+        Histogramf hist;
+        if (faces)
+            vcg::tri::Stat<VCGMesh>::ComputePerFaceQualityHistogram(mesh, hist);
+        else
+            vcg::tri::Stat<VCGMesh>::ComputePerVertexQualityHistogram(mesh, hist);
+        const Scalar perc = Scalar(params.getDouble(QStringLiteral("perc"), 0.0));
+        const Scalar lo = perc > 0 ? Scalar(hist.Percentile(perc / 100.0f)) : Scalar(hist.MinV());
+        const Scalar hi = perc > 0 ? Scalar(hist.Percentile(1.0f - perc / 100.0f)) : Scalar(hist.MaxV());
+        if (!std::isfinite(lo) || !std::isfinite(hi))
+            return fail(QObject::tr("Cannot normalize the %1 scalar: its range is not finite.").arg(elements));
+        if (!(hi > lo)) {
+            return fail(QObject::tr("Every %1 has the same scalar (%2), so there is no range to normalize.")
+                            .arg(elements).arg(lo));
+        }
+        // Cropped first, so that the rescaling spans what is left: vcglib's normalization maps the
+        // values' own extremes, which after the clamp are the crop's.
+        if (faces) {
+            vcg::tri::UpdateQuality<VCGMesh>::FaceClamp(mesh, lo, hi);
+            vcg::tri::UpdateQuality<VCGMesh>::FaceNormalize(mesh, 0.0f, 1.0f);
+            ensureFaceQuality(entry);
+        } else {
+            vcg::tri::UpdateQuality<VCGMesh>::VertexClamp(mesh, lo, hi);
+            vcg::tri::UpdateQuality<VCGMesh>::VertexNormalize(mesh, 0.0f, 1.0f);
+            ensureVertexQuality(entry);
+        }
+        doc.markMeshScalarChanged(meshIndex, QObject::tr("Normalized the %1 scalar of '%2'")
+                                                 .arg(elements, meshLabel(entry, meshIndex)));
+        return qualitySuccess(
+            meshIndex,
+            faces ? MeshFilterVisualizationAttribute::FaceQuality : MeshFilterVisualizationAttribute::VertexQuality,
+            { QObject::tr("Mapped %1 .. %2 onto 0 .. 1.").arg(lo).arg(hi) });
+    }
+
     if (filterId == QString::fromLatin1(kFilterMapEQuality)) {
         // VCGLib has ComputePerEdgeQualityMinMax but no per-edge histogram, so the
         // percentile crop the vertex and face versions offer has nothing to stand on.
@@ -679,6 +781,17 @@ MeshFilterRunResult ColorProcFilterPlugin::runFilter(
             vcg::tri::UpdateQuality<VCGMesh>::VertexRMSCurvatureFromHGAttribute(mesh);
         else
             vcg::tri::UpdateQuality<VCGMesh>::VertexAbsoluteCurvatureFromHGAttribute(mesh);
+        // VCGLib leaves both curvatures in the attributes KH and KG. The chosen one is now the
+        // current scalar, which the framework names; the other stays as a scalar of its own,
+        // under the name the other curvature filters give it.
+        const auto keepAs = [&](const char *attribute, const char *name, bool chosen) {
+            using MeshScalars::Element;
+            if (!chosen)
+                MeshScalars::store(mesh, Element::Vertex, name, MeshScalars::storedValues(mesh, Element::Vertex, attribute));
+            MeshScalars::removeStored(mesh, Element::Vertex, attribute);
+        };
+        keepAs("KH", "mean_curvature", curvatureType == QStringLiteral("mean"));
+        keepAs("KG", "gaussian_curvature", curvatureType == QStringLiteral("gaussian"));
 
         ensureVertexQuality(entry);
         Histogramf hist;

@@ -47,12 +47,14 @@ const QHash<QString, QString> &aboutName()
         { QStringLiteral("external/quadwild-bimdf"),      QStringLiteral("QuadWild-BiMDF") },
         { QStringLiteral("external/texture-consolidation"), QStringLiteral("TextureConsolidation") },
         { QStringLiteral("external/TextureSignalProcessing"), QStringLiteral("TextureSignalProcessing") },
+        { QStringLiteral("external/opengr"),              QStringLiteral("OpenGR") },
         // vcpkg dependencies (vcpkg.json)
         { QStringLiteral("cgal"),                         QStringLiteral("CGAL") },
         { QStringLiteral("libigl"),                       QStringLiteral("libigl") },
         { QStringLiteral("geogram"),                      QStringLiteral("Geogram") },
         { QStringLiteral("embree"),                       QStringLiteral("Embree") },
         // Vendored trees (plugins/*/upstream, plugins/*/Src)
+        { QStringLiteral("filter_zippering"),             QStringLiteral("ZipPack") },
         { QStringLiteral("filter_bpa"),                   QStringLiteral("BPA") },
         { QStringLiteral("filter_instant_meshes"),        QStringLiteral("Instant Meshes") },
         { QStringLiteral("filter_isoparam"),              QStringLiteral("Isoparametrization") },
@@ -79,6 +81,7 @@ const QHash<QString, QString> &notGeometry()
         { QStringLiteral("lib3mf"),         QStringLiteral("3MF file format") },
         { QStringLiteral("libe57format"),   QStringLiteral("E57 file format") },
         { QStringLiteral("laszip"),         QStringLiteral("LAS and LAZ file formats") },
+        { QStringLiteral("io_fbx"),         QStringLiteral("FBX file format (ufbx, vendored)") },
         { QStringLiteral("xerces-c"),       QStringLiteral("XML, required by libE57Format") },
         { QStringLiteral("rapidobj"),       QStringLiteral("OBJ file format") },
         { QStringLiteral("stb"),            QStringLiteral("image loading and writing") },

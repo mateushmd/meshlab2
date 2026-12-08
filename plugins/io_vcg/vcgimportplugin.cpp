@@ -2,12 +2,15 @@
 
 #include "meshioplugin.h"
 #include "meshiopluginmanager.h"
+#include "meshscalars.h"
 
 #include <wrap/io_trimesh/export_obj.h>
 #include <wrap/io_trimesh/export_off.h>
 #include <wrap/io_trimesh/export_ply.h>
 #include <wrap/io_trimesh/export_stl.h>
 #include <wrap/io_trimesh/import.h>
+#include <wrap/io_trimesh/import_ptx.h>
+#include <vcg/complex/append.h>
 #include <vcg/complex/algorithms/clean.h>
 
 #include <QDir>
@@ -19,7 +22,11 @@
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <memory>
+#include <sstream>
+#include <string_view>
 
 namespace {
 constexpr int kErrSaveUnsupportedFormat = -1000;
@@ -28,21 +35,35 @@ constexpr int kErrSavePlyBase = -2000;
 constexpr int kErrSaveObjBase = -3000;
 constexpr int kErrSaveStlBase = -4000;
 constexpr int kErrSaveOffBase = -5000;
+constexpr int kErrPtxOpen = -6000;
+constexpr int kErrPtxRead = -6001;
+// A PLY load error of VCGLib's (ImporterPLY::ErrorMsg), encoded as the save errors are.
+constexpr int kErrLoadPlyBase = -7000;
 // The STL load option (loadParameters).
 constexpr auto kMergeDuplicateVertices = "mergeDuplicateVertices";
+// The PTX load options.
+constexpr auto kPtxPointsOnly = "pointsOnly";
+constexpr auto kPtxFlipFaces = "flipFaces";
+constexpr auto kPtxMaxAngle = "maxAngle";
+// What the scalar a PTX scan's fourth column becomes is called: the return's intensity.
+constexpr auto kPtxScalarName = "intensity";
 
 QString normalizedExtension(const QString &filename)
 {
     return QFileInfo(filename).suffix().trimmed().toLower();
 }
 
+// Not .vmi, which vcglib's generic importer also reads: it is a raw memory image of the writing
+// program's mesh, pointers included, so it trusts its file entirely, and loading one into
+// VCGMesh leaves every vertex's optional components pointing at the writer's container.
+// MeshLab never writes it.
 bool isSupportedLoadExtension(const QString &ext)
 {
     return ext == QLatin1String("ply")
         || ext == QLatin1String("obj")
         || ext == QLatin1String("stl")
         || ext == QLatin1String("off")
-        || ext == QLatin1String("vmi");
+        || ext == QLatin1String("ptx");
 }
 
 bool isSupportedSaveExtension(const QString &ext)
@@ -133,9 +154,193 @@ int loadMaskCapabilityForExtension(const QString &ext)
         return M::IOM_VERTCOORD | M::IOM_VERTCOLOR | M::IOM_VERTNORMAL
             | M::IOM_FACEINDEX | M::IOM_FACECOLOR | M::IOM_FACENORMAL
             | M::IOM_BITPOLYGONAL;
-    if (ext == QLatin1String("vmi"))
-        return M::IOM_ALL;
+    if (ext == QLatin1String("ptx"))
+        return M::IOM_VERTCOORD | M::IOM_VERTCOLOR | M::IOM_VERTQUALITY | M::IOM_VERTNORMAL
+            | M::IOM_FACEINDEX;
     return 0;
+}
+
+// Every scan of a PTX file, in file order: a grid of samples, each scan placed by the
+// registration matrix in its header and triangulated across neighboring samples unless only
+// the points are asked for. Unsampled points (the origin) and triangles seen at a grazing angle
+// are left out. Fails when a scan cannot be read, the file ending in the middle of one included.
+int readPtxScans(const QString &filename, const MeshFilterParameterValues &options, vcg::CallBackPos *cb,
+    std::vector<std::unique_ptr<VCGMesh>> &scans, int &loadMask)
+{
+    using Importer = vcg::tri::io::ImporterPTX<VCGMesh>;
+    Importer::Info info;
+    info.pointsonly = options.value(QString::fromLatin1(kPtxPointsOnly), true).toBool();
+    info.flipfaces = options.value(QString::fromLatin1(kPtxFlipFaces), false).toBool();
+    info.angle = options.value(QString::fromLatin1(kPtxMaxAngle), 85.0).toFloat();
+    FILE *fp = std::fopen(QFile::encodeName(filename).constData(), "rb");
+    if (!fp)
+        return kErrPtxOpen;
+    const auto close = qScopeGuard([fp] { std::fclose(fp); });
+    for (;;) {
+        // Whitespace after the last scan is the end of the file; anything else starts a scan.
+        int c;
+        while ((c = std::fgetc(fp)) != EOF && std::isspace(c)) {}
+        if (c == EOF)
+            break;
+        std::ungetc(c, fp);
+        auto scan = std::make_unique<VCGMesh>();
+        if (!Importer::readPTX(*scan, fp, info, cb))
+            return kErrPtxRead;
+        scans.push_back(std::move(scan));
+    }
+    if (scans.empty())
+        return kErrPtxRead;
+    using M = vcg::tri::io::Mask;
+    loadMask = M::IOM_VERTCOORD | M::IOM_VERTCOLOR | M::IOM_VERTQUALITY
+        | (info.pointsonly ? M::IOM_VERTNORMAL : M::IOM_FACEINDEX);
+    return 0;
+}
+
+// ---- PLY scalars -------------------------------------------------------------------------
+// A PLY file keeps a layer's scalars (docs/design/data_model.md#named-scalars) as properties of
+// the vertex and face elements. The current scalar is the standard `quality` property, which
+// every PLY reader knows, and a header comment names it ("comment current_vertex_scalar
+// curvature") when it is not the default; edges have a current scalar too. Each stored scalar is
+// a float property of its own name. Reading, every numeric property VCGLib leaves alone becomes
+// a stored scalar: that is how files from other tools bring their per-element values.
+
+using PlyImporter = vcg::tri::io::ImporterPLY<VCGMesh>;
+using MeshScalars::Element;
+
+// "current_vertex_scalar": the header comment naming an element's current scalar.
+std::string currentScalarComment(Element element)
+{
+    return "current_" + MeshScalars::elementKey(element).toStdString() + "_scalar";
+}
+
+// Whether VCGLib's importer reads a property of this name into a standard field (ImporterPLY's
+// VertDesc and FaceDesc tables), whatever its type.
+bool isStandardPlyProperty(Element element, const std::string &name)
+{
+    const bool vertex = element == Element::Vertex;
+    const int count = vertex ? _VERTDESC_LAST_ : _FACEDESC_LAST_;
+    for (int i = 0; i < count; ++i)
+        if (name == (vertex ? PlyImporter::VertDesc(i) : PlyImporter::FaceDesc(i)).propname)
+            return true;
+    return false;
+}
+
+// A stored scalar is written under its name, unless VCGLib would read that property into a
+// standard field -- `quality`, the current scalar's, above all -- and then as scalar_<name>.
+// A name that would read back as escaped is escaped too, so the mapping goes both ways.
+constexpr std::string_view kEscapePrefix = "scalar_";
+bool needsEscape(Element element, const std::string &name)
+{
+    return isStandardPlyProperty(element, name)
+        || (name.rfind(kEscapePrefix, 0) == 0 && needsEscape(element, name.substr(kEscapePrefix.size())));
+}
+std::string plyPropertyName(Element element, const std::string &name)
+{
+    return needsEscape(element, name) ? std::string(kEscapePrefix) + name : name;
+}
+std::string scalarNameOfPlyProperty(Element element, const std::string &property)
+{
+    const std::string unescaped = property.rfind(kEscapePrefix, 0) == 0 ? property.substr(kEscapePrefix.size()) : std::string();
+    return !unescaped.empty() && needsEscape(element, unescaped) ? unescaped : property;
+}
+
+// Reads the header of a PLY file and sets info up to load its scalars: the names of the
+// current ones, from the comments, into context, and a float attribute on mesh, with its
+// descriptor, for every other numeric property of the vertex and face elements. A property
+// whose name is an identifier keeps it; the others are made one (MeshScalars::nameFrom) and
+// suffixed when that is taken, by another property or by the current scalar. VCGLib reads at
+// most MAX_USER_DATA bytes of them per element; the rest are left out, and context says so.
+void preparePlyScalars(const char *path, VCGMesh &mesh, vcg::tri::io::PlyInfo &info, MeshIOLoadContext &context)
+{
+    vcg::ply::PlyFile header;
+    if (header.Open(path, vcg::ply::PlyFile::MODE_READ) == -1)
+        return; // the importer reports it
+    for (const std::string &comment : header.comments) {
+        std::istringstream words(comment);
+        std::string key, name;
+        words >> key >> name;
+        for (Element element : MeshScalars::kElements)
+            if (key == currentScalarComment(element) && !name.empty())
+                context.currentScalarNames[size_t(element)] = QString::fromStdString(name);
+    }
+    // Every property VCGLib reads into a standard field is marked as stored (bestored).
+    for (int i = 0; i < _VERTDESC_LAST_; ++i)
+        header.AddToRead(PlyImporter::VertDesc(i));
+    for (int i = 0; i < _FACEDESC_LAST_; ++i)
+        header.AddToRead(PlyImporter::FaceDesc(i));
+
+    constexpr size_t kMaxScalars = MAX_USER_DATA / sizeof(float);
+    for (const vcg::ply::PlyElement &plyElement : header.elements) {
+        const bool vertex = plyElement.name == "vertex";
+        if (!vertex && plyElement.name != "face")
+            continue;
+        const Element element = vertex ? Element::Vertex : Element::Face;
+        // The current scalar's name, as the Document will take it (prepareImportedMesh).
+        QStringList taken;
+        for (const vcg::ply::PlyProperty &property : plyElement.props)
+            if (property.name == "quality" && property.bestored) {
+                const QString &named = context.currentScalarNames[size_t(element)];
+                taken << (MeshScalars::isValidName(named) ? named : QString::fromLatin1(MeshScalars::kDefaultName));
+            }
+        std::vector<std::pair<const vcg::ply::PlyProperty *, QString>> scalars;
+        for (const bool valid : { true, false })
+            for (const vcg::ply::PlyProperty &property : plyElement.props) {
+                const QString read = QString::fromStdString(scalarNameOfPlyProperty(element, property.name));
+                if (property.islist || property.bestored || MeshScalars::isValidName(read) != valid)
+                    continue;
+                const QString base = MeshScalars::nameFrom(read);
+                QString name = base;
+                for (int n = 2; taken.contains(name); ++n)
+                    name = QStringLiteral("%1_%2").arg(base).arg(n);
+                taken << name;
+                scalars.emplace_back(&property, name);
+            }
+        if (scalars.size() > kMaxScalars) {
+            QStringList skipped;
+            for (size_t i = kMaxScalars; i < scalars.size(); ++i)
+                skipped << QString::fromStdString(scalars[i].first->name);
+            context.messages << QObject::tr("Read %1 %2 scalars and left out the other %3: %4.")
+                                    .arg(kMaxScalars).arg(MeshScalars::elementLabel(element)).arg(skipped.size())
+                                    .arg(skipped.join(QStringLiteral(", ")));
+            scalars.resize(kMaxScalars);
+        }
+        for (const auto &[property, name] : scalars) {
+            const std::string key = name.toStdString();
+            const auto type = vcg::ply::PlyTypes(property->tipo);
+            if (vertex) {
+                vcg::tri::Allocator<VCGMesh>::GetPerVertexAttribute<float>(mesh, key);
+                info.addPerVertexScalarAttribute(key, type, property->name);
+                info.VertDescriptorVec.back().memtype1 = vcg::ply::T_FLOAT;
+            } else {
+                vcg::tri::Allocator<VCGMesh>::GetPerFaceAttribute<float>(mesh, key);
+                info.addPerFaceScalarAttribute(key, type, property->name);
+                info.FaceDescriptorVec.back().memtype1 = vcg::ply::T_FLOAT;
+            }
+        }
+    }
+}
+
+// The PLY save's header: the stored vertex and face scalars as float properties, and the names
+// of the current scalars it writes. Stored edge scalars are not written: VCGLib's PlyInfo has
+// no edge properties.
+void preparePlyScalarSave(const VCGMesh &mesh, int saveMask, const MeshIOSaveOptions &options,
+                          vcg::tri::io::PlyInfo &info)
+{
+    info.mask = saveMask;
+    for (Element element : { Element::Vertex, Element::Face })
+        for (const QString &name : MeshScalars::storedNames(mesh, element)) {
+            const std::string key = name.toStdString();
+            if (element == Element::Vertex)
+                info.AddPerVertexFloatAttribute(key, plyPropertyName(element, key));
+            else
+                info.AddPerFaceFloatAttribute(key, plyPropertyName(element, key));
+        }
+    for (Element element : MeshScalars::kElements) {
+        const QString &name = options.currentScalarNames[size_t(element)];
+        if ((saveMask & MeshScalars::ioMaskBit(element)) && !name.isEmpty()
+            && name != QLatin1String(MeshScalars::kDefaultName))
+            info.comments.push_back(currentScalarComment(element) + " " + name.toStdString());
+    }
 }
 
 bool saveWritesTextureReferences(int saveMask)
@@ -301,7 +506,7 @@ public:
             QStringLiteral("obj"),
             QStringLiteral("stl"),
             QStringLiteral("off"),
-            QStringLiteral("vmi")
+            QStringLiteral("ptx")
         };
     }
 
@@ -333,6 +538,8 @@ public:
     // vertex. Whether to merge them is the one thing an STL load leaves to the user.
     std::vector<MeshFilterParameterDescriptor> loadParameters(const QString &filename) const override
     {
+        if (normalizedExtension(filename) == QLatin1String("ptx"))
+            return ptxLoadParameters();
         if (normalizedExtension(filename) != QLatin1String("stl"))
             return {};
         MeshFilterParameterDescriptor merge;
@@ -353,6 +560,13 @@ public:
     int load(const QString &filename, VCGMesh &mesh, vcg::CallBackPos *cb, int *outLoadMask,
         MeshIOMaterialSet *outMaterialSet, MeshIOLoadContext &context) const override
     {
+        const QString ext = normalizedExtension(filename);
+        if (ext == QLatin1String("ptx") || ext == QLatin1String("ply")) {
+            if (outMaterialSet)
+                outMaterialSet->clear();
+            return ext == QLatin1String("ply") ? loadPly(filename, mesh, cb, outLoadMask, context)
+                                               : loadPtx(filename, mesh, cb, outLoadMask, context);
+        }
         const int err = MeshIOPlugin::load(filename, mesh, cb, outLoadMask, outMaterialSet, context);
         if (err != 0 || normalizedExtension(filename) != QLatin1String("stl")
             || !context.options.value(QString::fromLatin1(kMergeDuplicateVertices), true).toBool())
@@ -374,6 +588,11 @@ public:
         int loadMask = 0;
         const QFileInfo fi(filename);
         const QString ext = fi.suffix().toLower();
+        if (ext == QLatin1String("ptx") || ext == QLatin1String("ply")) {
+            MeshIOLoadContext context;
+            return ext == QLatin1String("ply") ? loadPly(filename, mesh, cb, outLoadMask, context)
+                                               : loadPtx(filename, mesh, cb, outLoadMask, context);
+        }
         const QString previousCwd = QDir::currentPath();
         bool switchedCwd = false;
 
@@ -398,7 +617,33 @@ public:
 
     QString filterString() const override
     {
-        return QObject::tr("Mesh Files (*.ply *.obj *.stl *.off *.vmi)");
+        return QObject::tr("Mesh Files (*.ply *.obj *.stl *.off *.ptx)");
+    }
+
+    // A PTX file holds one scan after another, each a layer of its own here.
+    bool holdsScenes(const QString &filename) const override
+    {
+        return normalizedExtension(filename) == QLatin1String("ptx");
+    }
+
+    int loadScene(const QString &filename, std::vector<MeshIOSceneLayer> &layers, vcg::CallBackPos *cb,
+        MeshIOLoadContext &context) const override
+    {
+        layers.clear();
+        std::vector<std::unique_ptr<VCGMesh>> scans;
+        int loadMask = 0;
+        if (const int err = readPtxScans(filename, context.options, cb, scans, loadMask))
+            return err;
+        const QString base = QFileInfo(filename).completeBaseName();
+        for (size_t i = 0; i < scans.size(); ++i) {
+            MeshIOSceneLayer layer;
+            layer.mesh = std::move(scans[i]);
+            layer.loadMask = loadMask;
+            layer.label = QStringLiteral("%1 scan %2").arg(base).arg(i + 1);
+            layer.currentScalarNames[size_t(Element::Vertex)] = QString::fromLatin1(kPtxScalarName);
+            layers.push_back(std::move(layer));
+        }
+        return 0;
     }
 
     int save(
@@ -462,12 +707,9 @@ public:
                 && !mesh.face.IsFFAdjacencyEnabled();
             if (restoreDisabledFF)
                 mesh.face.EnableFFAdjacency();
-            const int err = vcg::tri::io::ExporterPLY<VCGMesh>::Save(
-                mesh,
-                path,
-                saveMask,
-                options.binary,
-                cb);
+            vcg::tri::io::PlyInfo info;
+            preparePlyScalarSave(mesh, saveMask, options, info);
+            const int err = vcg::tri::io::ExporterPLY<VCGMesh>::Save(mesh, path, options.binary, info, cb);
             if (restoreDisabledFF)
                 mesh.face.DisableFFAdjacency();
             return reportTextures(encodeExporterError(kErrSavePlyBase, err));
@@ -507,12 +749,19 @@ public:
 
     QString errorString(int errCode) const override
     {
+        if (errCode == kErrPtxOpen)
+            return QObject::tr("Cannot open the PTX file.");
+        if (errCode == kErrPtxRead)
+            return QObject::tr("A scan of the PTX file could not be read: a malformed header, a size "
+                               "too large, or a file ending before the scan does.");
         if (errCode == kErrSaveUnsupportedFormat)
             return QObject::tr("Unsupported export format");
         if (errCode == kErrSaveTextureCopyFailed)
             return QObject::tr("Failed to write or copy one or more texture files");
 
         int exporterErr = 0;
+        if (decodeExporterError(errCode, kErrLoadPlyBase, &exporterErr))
+            return QString::fromLatin1(PlyImporter::ErrorMsg(exporterErr));
         if (decodeExporterError(errCode, kErrSavePlyBase, &exporterErr))
             return QString::fromLatin1(vcg::tri::io::ExporterPLY<VCGMesh>::ErrorMsg(exporterErr));
         if (decodeExporterError(errCode, kErrSaveObjBase, &exporterErr))
@@ -525,9 +774,85 @@ public:
         return QString::fromLatin1(vcg::tri::io::Importer<VCGMesh>::ErrorMsg(errCode));
     }
 
-    bool isLoadErrorCritical(const QString &, int errCode) const override
+    bool isLoadErrorCritical(const QString &filename, int errCode) const override
     {
+        if (normalizedExtension(filename) == QLatin1String("ptx"))
+            return true;
+        if (int plyErr = 0; decodeExporterError(errCode, kErrLoadPlyBase, &plyErr))
+            return PlyImporter::ErrorCritical(plyErr);
         return vcg::tri::io::Importer<VCGMesh>::ErrorCritical(errCode);
+    }
+
+private:
+    // VCGLib's importer, with the file's scalars (preparePlyScalars).
+    static int loadPly(const QString &filename, VCGMesh &mesh, vcg::CallBackPos *cb, int *outLoadMask,
+        MeshIOLoadContext &context)
+    {
+        const QByteArray path = QFile::encodeName(filename);
+        vcg::tri::io::PlyInfo info;
+        info.cb = cb;
+        preparePlyScalars(path.constData(), mesh, info, context);
+        const int err = PlyImporter::Open(mesh, path.constData(), info);
+        if (outLoadMask)
+            *outLoadMask = info.mask;
+        return encodeExporterError(kErrLoadPlyBase, err);
+    }
+
+    // All the scans in one layer, as E57 does; sceneLayerCount says Import Layers reads them apart.
+    static int loadPtx(const QString &filename, VCGMesh &mesh, vcg::CallBackPos *cb, int *outLoadMask,
+        MeshIOLoadContext &context)
+    {
+        std::vector<std::unique_ptr<VCGMesh>> scans;
+        int loadMask = 0;
+        if (const int err = readPtxScans(filename, context.options, cb, scans, loadMask))
+            return err;
+        mesh.Clear();
+        for (const auto &scan : scans)
+            vcg::tri::Append<VCGMesh, VCGMesh>::Mesh(mesh, *scan);
+        context.sceneLayerCount = int(scans.size());
+        context.currentScalarNames[size_t(Element::Vertex)] = QString::fromLatin1(kPtxScalarName);
+        if (outLoadMask)
+            *outLoadMask = loadMask;
+        return 0;
+    }
+
+    static std::vector<MeshFilterParameterDescriptor> ptxLoadParameters()
+    {
+        MeshFilterParameterDescriptor points;
+        points.id = QString::fromLatin1(kPtxPointsOnly);
+        points.label = QObject::tr("Points only");
+        points.helpMarkdown = QObject::tr(
+            "A PTX scan is a grid of samples taken by the scanner row by row. On, each scan is read as "
+            "a point cloud, with a normal and radius estimated from its grid neighbors; isolated "
+            "samples, which get no normal, are left out. Off, neighboring samples are joined into "
+            "triangles.");
+        points.type = MeshFilterParameterType::Bool;
+        points.defaultValue = true;
+
+        MeshFilterParameterDescriptor flip;
+        flip.id = QString::fromLatin1(kPtxFlipFaces);
+        flip.label = QObject::tr("Flip orientation");
+        flip.helpMarkdown = QObject::tr(
+            "Scanners write the grid in opposite directions (Leica's exporter counterclockwise, "
+            "FARO's clockwise), so the normals of one come out pointing away from the scanner. On, "
+            "they are turned around.");
+        flip.type = MeshFilterParameterType::Bool;
+        flip.defaultValue = false;
+
+        MeshFilterParameterDescriptor angle;
+        angle.id = QString::fromLatin1(kPtxMaxAngle);
+        angle.label = QObject::tr("Max angle (deg)");
+        angle.helpMarkdown = QObject::tr(
+            "Neighboring samples whose surface is seen from the scanner at a grazing angle are "
+            "usually on two different surfaces, one behind the other. Triangles, and for points "
+            "the neighbors used to estimate the normal, seen at more than this angle from the "
+            "scanner's line of sight are left out.");
+        angle.type = MeshFilterParameterType::Double;
+        angle.defaultValue = 85.0;
+        angle.minValue = 0.0;
+        angle.maxValue = 90.0;
+        angle.decimals = 1;
+        return { points, flip, angle };
     }
 };
 }

@@ -48,15 +48,19 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 install -m 755 "$BUILD_DIR/MeshLab" "$APPDIR/usr/bin/MeshLab"
 
+# The shipped environment maps, beside the executable where the build put them.
+[ -d "$BUILD_DIR/environments" ] || { echo "$BUILD_DIR/environments not found - build it first" >&2; exit 1; }
+cp -a "$BUILD_DIR/environments" "$APPDIR/usr/bin/"
+
 # The helper programs of QuadWild and, when built, TextureConsolidation. Beside the
 # executable, which is where the plugins look, but only what the build copied there: each
 # directory is also that helper set's own build tree.
 HELPER_EXECUTABLES=()
-for set in quadwild-bimdf texture-consolidation; do
+for set in quadwild-bimdf texture-consolidation zippering; do
 	HELPERS="$BUILD_DIR/$set"
 	if [ ! -d "$HELPERS/bin" ]; then
-		# TextureConsolidation's plugin can be off or skipped; QuadWild's cannot.
-		[ "$set" = texture-consolidation ] && continue
+		# QuadWild is required by this package configuration.
+		[ "$set" != quadwild-bimdf ] && continue
 		echo "$HELPERS/bin not found - build it first" >&2
 		exit 1
 	fi

@@ -18,6 +18,7 @@
 #include <functional>
 #include <QString>
 #include <QStringList>
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -75,6 +76,13 @@ public:
         std::uint64_t selectionRevision = 0;
         std::uint64_t colorRevision = 0;
         std::uint64_t scalarRevision = 0;
+        // The average distance from a vertex to its six nearest, which the @pointSpacing
+        // bound token resolves to (FilterDescriptorLoader), kept for the geometryRevision it
+        // was computed at: every menu refresh resolves every descriptor, and the kd-tree it
+        // needs costs about 0.14 s per million points.
+        mutable bool pointSpacingValid = false;
+        mutable std::uint64_t pointSpacingRevision = 0;
+        mutable double pointSpacing = 0;
         QMatrix4x4 transform;
         QString name;
         QString sourcePath;
@@ -90,6 +98,9 @@ public:
         MeshFilterParameterValues loadOptions;
         // Logical face count for faux-edge polygon meshes; -1 for triangle meshes.
         int polygonFaceCount = -1;
+        // The name of the current vertex, face and edge scalar (MeshScalars, indexed by
+        // MeshScalars::Element); empty reads as "quality" while ioMask says the scalar exists.
+        std::array<QString, 3> currentScalarNames;
         // Plugin-owned intermediates keyed by owner (see setLayerData). Immutable and
         // shared, so copying this map is O(entries) and never touches the payloads.
         std::map<QString, LayerDataPtr> pluginData;
@@ -208,8 +219,9 @@ public:
     // defaults (options and errorMessage as for loadMesh). The layers have no file of their
     // own for now -- they cannot be reloaded, and Save asks for a file. exportVisibleLayers
     // writes the visible layers to one scene file, each with its matrix and label; it changes
-    // no layer, and no layer's file. Both return 0 or an error.
+    // no layer, and no layer's file (MeshIOPlugin::savesScenes). Both return 0 or an error.
     bool holdsScenes(const QString &filename) const;
+    bool savesScenes(const QString &filename) const;
     int importLayers(const QString &filename, QString *errorMessage = nullptr,
                      const MeshFilterParameterValues &options = {});
     int exportVisibleLayers(const QString &filename, QString *errorMessage = nullptr);
@@ -572,7 +584,7 @@ public:
     CpuImageMemoryStats cpuImageMemoryStats() const;
     UndoMemoryStats undoMemoryStats() const;
 
-signals:
+Q_SIGNALS: // not `signals`: io_usd includes this header with QT_NO_KEYWORDS
     // A project load has put all its layers in. While it runs, meshAdded and its companions
     // are still emitted per layer, but views that rebuild themselves from the whole
     // document (the layer tree, the filter menus) wait for this instead: a rebuild that
@@ -684,7 +696,7 @@ private:
         QString selected;
     };
     ImportedTextureInfo prepareImportedMesh(MeshEntry &entry, const QString &filename, int loadMask,
-        const MeshIOMaterialSet &loadedMaterialSet);
+        const MeshIOMaterialSet &loadedMaterialSet, const std::array<QString, 3> &currentScalarNames);
     void logImportedMesh(const MeshEntry &entry, int loadMask, const ImportedTextureInfo &textures);
     // What a save hands an exporter for a layer: the texture assets with the file that holds
     // each image (none when no file does, and the exporter writes it), and the mask -- the one

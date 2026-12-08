@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QMetaType>
+#include <QQuaternion>
 #include <QString>
 #include <QVector3D>
 
@@ -37,6 +38,25 @@ enum class FillBackLighting {
     Fancy
 };
 
+// How a fill with an opacity below one is combined with what is behind it. Neither needs the
+// triangles sorted: the fill is drawn after every opaque one, tested against their depth and
+// writing none of its own, so all of its layers show. Blend puts it over what is behind
+// (a layer of opacity a keeps 1 - a of it), exact whatever the order where the layers share
+// one color, and off only by the differences in their shading. Additive adds it, which never
+// depends on the order and brightens where layers pile up: an x-ray look.
+enum class FillTransparency {
+    Blend = 0,
+    Additive
+};
+
+// What is drawn behind the scene: the two-color gradient, or the environment map
+// (EnvironmentRegistry) as seen from the eye, sharp or blurred.
+enum class SceneBackground {
+    Gradient = 0,
+    Environment,
+    EnvironmentBlurred
+};
+
 enum class FillColorSource {
     Constant = 0,
     PerVertex,
@@ -54,10 +74,18 @@ enum class FillMaterial {
     Pbr
 };
 
+// Where one input of the PBR material comes from. Not every input takes every source: the base
+// color takes Constant (the fill color), PerVertex, PerFace (the layer's colors) and Texture;
+// metallic, roughness and occlusion take Scalar, the layer's scalar clamped to [0, 1] (per
+// vertex when it has one, else per face); the normal takes None and Texture. The panel lists
+// for each the sources it takes.
 enum class FillPbrTextureSource {
     None = 0,
     Constant,
-    Texture
+    Texture,
+    PerVertex,
+    PerFace,
+    Scalar
 };
 
 enum class FillPbrNormalMapSpace {
@@ -83,6 +111,11 @@ struct PbrFillParams {
     float                normalScale       = 1.0f;
     float                occlusionStrength = 1.0f;
     float                roughnessFactor   = 1.0f;
+    // None: not metallic. Constant: metallicFactor itself, for a mesh with no material of its
+    // own. Texture: the material's metallic (its factor, times the metallic channel of its
+    // metallic-roughness image), times metallicFactor.
+    FillPbrTextureSource metallicSource    = FillPbrTextureSource::Texture;
+    float                metallicFactor    = 1.0f;
 
     // Defined in rendersettingsjson.cpp, generated from the same field list as the
     // JSON conversions so the two cannot drift apart.
@@ -243,6 +276,12 @@ struct PerMeshRenderSettings {
     bool fillLighting = true;
     bool fillBackfaceCulling = false;
     FillBackLighting fillBackLighting = FillBackLighting::Single;
+    // Whether the fill samples its textures with the nearest texel instead of filtering, to see
+    // the texels themselves. Per mesh, and shared by both materials, as lighting and culling are.
+    bool fillTextureNearestSampling = false;
+    // 1 draws the fill opaque; below it, the fill shows what is behind it, see FillTransparency.
+    float fillOpacity = 1.0f;
+    FillTransparency fillTransparency = FillTransparency::Blend;
     FillMaterial fillMaterial = FillMaterial::Plain;
     PbrFillParams fillPbr;
     PlainFillParams fillPlain;
@@ -324,9 +363,26 @@ struct GlobalRenderSettings {
     bool uvShowFullTexture = false;
     int uvTextureChannel = 0;
     bool uvTextureNearestSampling = false;
-    bool fillTextureNearestSampling = false;
     QColor sceneBackgroundTopColor = QColor(0, 0, 0);
     QColor sceneBackgroundBottomColor = QColor(128, 128, 255);
+    SceneBackground sceneBackground = SceneBackground::Gradient;
+    // The environment map, by id (its file name without the extension). An id that is not
+    // installed falls back to this default, the neutral studio, or to whatever map there is.
+    QString environmentId = QStringLiteral("studio_small_09");
+    // How the environment is turned in the scene: rotates a direction of the map's own frame
+    // into the scene's. The environment is fixed to the scene, so it turns with the
+    // trackball; this turns it relative to the scene, as the light drag does (Ctrl+Shift).
+    QQuaternion environmentOrientation;
+    // In stops: the radiance of the environment background and of the PBR material is
+    // multiplied by 2^exposure before tone mapping.
+    float environmentExposure = 0.0f;
+    // How strongly the environment lights the PBR material, 1 as captured.
+    float environmentIntensity = 1.0f;
+    // The PBR material's headlight, a directional light from the light direction, added to the
+    // environment: 1 lights a white diffuse surface facing it as a uniform environment of
+    // radiance 1 does. Off by default, as the environment lights the scene from all sides;
+    // without any map the PBR material is lit by a neutral gray and at least 1 of this.
+    float headlightIntensity = 0.0f;
     int qualityHistogramBins = 32;
     QualityHistogramSource qualityHistogramSource = QualityHistogramSource::Auto;
     bool qualityHistogramFixedRange = false;
