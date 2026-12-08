@@ -1,12 +1,3 @@
-# Local NixOS build environment for MeshLab (meshlab2). Not used by CI or vcpkg.
-#
-#   nix run path:./nix#setup      init submodules that are not checked out yet
-#   nix run path:./nix#build      setup + configure (first time / --fresh) + build into build-nix/
-#   nix run path:./nix            run build-nix/MeshLab
-#   nix develop path:./nix        interactive shell with the toolchain
-#
-# The apps register build-nix/.nix-profile as a GC root, so nix-collect-garbage
-# no longer deletes the libraries the built binary is linked against.
 {
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -47,9 +38,6 @@
         };
       } "mkdir -p $out && cp -r $src/include $out/";
 
-      # clangd for editors started inside `nix develop`. compile_commands.json calls Nix's
-      # g++ wrapper; --query-driver lets clangd ask it for the libstdc++/glibc include paths,
-      # without which nothing (Qt included) resolves past the first #include <...>.
       clangd = pkgs.writeShellScriptBin "clangd" ''
         exec ${pkgs.clang-tools}/bin/clangd --query-driver='/nix/store/*-gcc-wrapper-*/bin/*' "$@"
       '';
@@ -67,8 +55,9 @@
           pkgs.libe57format pkgs.xercesc pkgs.stb pkgs.muparser pkgs.glm pkgs.nanoflann
           pkgs.fmt pkgs.qhull pkgs.jsoncpp pkgs.openblas pkgs.llvmPackages.openmp
           pkgs.vulkan-headers pkgs.vulkan-loader pkgs.libGL
-          pkgs.laszip                                      # plugins/io_las
-          pkgs.libpng pkgs.libjpeg pkgs.zlib               # external/texture-consolidation
+          pkgs.laszip
+          pkgs.openvdb pkgs.c-blosc
+          pkgs.libpng pkgs.libjpeg pkgs.zlib
         ];
         shellHook = ''
           export nanobind_DIR="$(python3 -m nanobind --cmake_dir)"
@@ -93,10 +82,7 @@
         if [ ! -f .gitmodules ] || [ ! -f CMakePresets.json ]; then
           echo "run this from the meshlab2 repo root" >&2; exit 1
         fi
-        # Initialize only submodules that are not checked out ('-' in status), at any depth.
-        # Each one is initialized from its own parent repo, so already checked-out
-        # submodules are never reset or detached. quadwild-bimdf's nested submodules are
-        # skipped: some live on an unreachable server, and that plugin is built OFF.
+
         qw=external/quadwild-bimdf
         n=0
         while :; do
