@@ -320,10 +320,10 @@ add_subdirectory(filter_test)
 if (TARGET MeshLab2PluginFilterTest)
     target_link_libraries(MeshLab2Plugins PUBLIC MeshLab2PluginFilterTest) 
     target_compile_definitions(MeshLab2Plugins PRIVATE MESHLAB2_PLUGIN_FILTER_TEST_ENABLED=1)
+endif()
 
 add_subdirectory(filter_zippering)
 if (TARGET MeshLab2PluginFilterZippering)
     target_link_libraries(MeshLab2Plugins PUBLIC MeshLab2PluginFilterZippering)
     target_compile_definitions(MeshLab2Plugins PRIVATE MESHLAB2_PLUGIN_FILTER_ZIPPERING_ENABLED=1)
-
 endif()
