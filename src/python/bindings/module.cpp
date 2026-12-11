@@ -1,5 +1,6 @@
 #include "meshset_core.h"
 #include "pymesh.h"
+#include "filtercategories.h"
 
 #if !defined(PYMESHLAB_STANDALONE)
 #include "mlgui.h"
@@ -62,6 +63,22 @@ nb::object variantToPython(const QVariant &v)
 
 NB_MODULE(_meshlab, m)
 {
+    m.def("filter_categories", [] {
+        nb::list out;
+        for (const QString &root : FilterCategories::roots()) {
+            nb::dict entry;
+            entry["name"] = root.toStdString();
+            entry["scope"] = FilterCategories::scope(root).toStdString();
+            nb::list subs;
+            for (const QString &sub : FilterCategories::subcategories(root))
+                subs.append(sub.toStdString());
+            entry["subcategories"] = subs;
+            out.append(entry);
+        }
+        return out;
+    }, "The filter categories: each root with a one-line scope and its subcategories,\n"
+       "in ontology order. A filter's category is a root or 'Root/Subcategory'.");
+
     m.doc() = "MeshLab Python bindings — MeshSet wraps the MeshLab Document.";
 
     nb::class_<FilterInfoRecord>(m, "FilterInfo")
@@ -99,9 +116,12 @@ NB_MODULE(_meshlab, m)
         // every operation here takes) or by *id* (a persistent opaque handle, minted
         // from 1 and never reused, which the render-state JSON keys mesh_render_modes
         // by). They are not interchangeable: the first mesh loaded has index 0 and id 1.
-        .def("current_mesh",       &MeshSetCore::currentMesh,
+        // A Mesh reads its layer from the MeshSet's document, so it keeps the MeshSet
+        // alive: MeshSet().current_mesh() used to outlive its document and crash on use.
+        .def("current_mesh",       &MeshSetCore::currentMesh, nb::keep_alive<0, 1>(),
              "The current Mesh object. Raises if the MeshSet has no current mesh.")
         .def("mesh",               &MeshSetCore::mesh,            nb::arg("index"),
+             nb::keep_alive<0, 1>(),
              "Mesh at this 0-based position in the layer list.")
         .def("current_mesh_index", &MeshSetCore::currentMeshIndex,
              "0-based position of the current mesh in the layer list, or -1 if there "
@@ -156,6 +176,9 @@ NB_MODULE(_meshlab, m)
         .def("save_project",       &MeshSetCore::saveProject,       nb::arg("file_name"))
         .def("filter_list",        &MeshSetCore::filterList)
         .def("list_filters",       &MeshSetCore::listFilters)
+        .def("search_filters",     &MeshSetCore::searchFilters, nb::arg("query"),
+             "The filters matching a query, best first, as the filter panel finds and ranks\n"
+             "them: every word must match, and search aliases apply (decimate finds Simplify).")
         .def("filter_descriptor",
              [](const MeshSetCore &ms, const std::string &filter) {
                  return variantToPython(ms.filterDescriptor(filter));

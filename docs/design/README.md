@@ -4,15 +4,34 @@ Three kinds of document live here, and the distinction is worth keeping:
 
 - **Reference** (this directory) — how MeshLab works *today*. Read these to
   understand or change the code; correct them when the code changes.
-- **[Proposals](proposals/)** — design settled before the code exists. Every one
-  says "not implemented" in its opening paragraph. When one ships, its content
-  moves into a reference document and the proposal is deleted, not left to rot.
+- **[Proposals](proposals/)** — proposed and in-progress work. The opening status
+  identifies what is implemented and what remains.
 - **[History](history/)** — dated records of work that is finished. They are
   evidence of how something came to be, not statements about the present.
   **Records are never edited after the fact**; if one turns out to be wrong,
   that is itself a fact about the record. Where a record's conclusions are still
   in force, the rule lives in a reference document and the record only shows the
   reasoning.
+
+## From proposal to history
+
+For a library, package, or feature that needs design work, start a document in
+[proposals](proposals/) before implementation. Record the goal, alternatives,
+dependencies, license where relevant, decisions, and the intended implementation
+and verification. Link it from the proposals table below. Small routine changes
+can go straight to implementation.
+
+Keep the proposal current while the work proceeds. Record decisions, changes of
+direction, implementation stages and measurements, and distinguish completed
+work from what remains. Update the table below as the status changes.
+
+When the work is complete, document how the shipped behavior works in the
+appropriate reference documents, and move the completed proposal to
+[history](history/) as a dated record. Update its status and links, replace its
+proposal-table entry with a history entry, and fix links to its former path.
+The history record preserves the decisions and evidence; the reference documents
+are maintained as the code evolves. Partially completed work remains a proposal
+while its remaining scope is active.
 
 ## Reference
 
@@ -44,12 +63,13 @@ Three kinds of document live here, and the distinction is worth keeping:
 
 | Document | Status |
 | --- | --- |
+| [Image Comparison](proposals/image_comparison.md) | Proposed image difference maps, masks and numerical reports, with color, structural, perceptual, depth and normal metrics. Integration audit and staged effort estimates await review. |
 | [Testing Framework](proposals/testing_framework.md) | Hybrid per-plugin/shared test organization, [419-definition split map](proposals/testing_split_map.md), smoke timings, execution metadata, and document/view/Python boundary coverage. Not implemented; maps await approval. |
-| [LLM Integration](proposals/llm_integration.md) | Option space for driving MeshLab from a model. Not implemented. |
+| [LLM Integration](proposals/llm_integration.md) | Option space for driving MeshLab from a model. The headless MCP server (`python -m pymeshlab2.mcp`) has landed; rendering, undo, the live-document bridge and evaluation are not implemented. |
 | [Filter Representation](proposals/filter_representation.md) | What a filter works on and produces (`Mesh/Triangle`, `Point Cloud`, ...) as a classification facet beside the category; moved out of Vocabulary. Not implemented. |
 | [Usage Statistics](proposals/usage_statistics.md) | Aggregate usage collection in two channels: an update check that counts installs by version and platform without an identifier, and an opt-in session digest the census lets you reweight. Privacy by construction — no free text, no timestamps, a budgeted fingerprint, country counted unlinked. The update check that carries the census has landed (see [Branches and Releases](release_process.md#how-installs-learn-about-a-release)); the counting endpoint and the opt-in digest are not implemented. |
 | [Local Usage Model](proposals/local_usage_model.md) | The other half: a local journal of the user's own actions, never transmitted, and the statistics built on it — search ranked by use, parameter defaults that learn, runtime estimates, next-filter and repeated-pipeline suggestions; the views that show a user their own record (session recap as a script, per-document provenance, comparison against the shipped prior) and four exports, including an air-gapped contribution bundle. Not implemented. |
-| [Gaussian Splatting](proposals/gaussian_splatting.md) | Splat loading, rendering and editing. Not implemented; some decisions taken, the renderer plan revised for Open3D 0.20's MIT splat pipeline, and the core prerequisite (named attributes surviving undo) landed for `float`, `Point3f` and `int`. |
+| [Gaussian Splatting](proposals/gaussian_splatting.md) | Splat loading, rendering and editing. Not implemented; some decisions taken, the renderer plan revised for Open3D 0.20's MIT splat pipeline, and the core prerequisite (named attributes surviving undo) landed for `float`, `Point3f` and `int`. Revised 2026-12-09: a splat layer is a point cloud with one typed `GaussianSplat<D>` per-vertex attribute (in vcglib), so its fields never appear as scalars; every format reads into that type, and the SH degree is a load option. |
 | [Named Scalars](proposals/scalar_fields.md) | Any number of named scalars per vertex, face and edge, one of each kind current and held in `Q()`, so readers and the renderer do not change: the framework names what a filter wrote from a new `scalarOutputs` manifest field, and today's named float attributes become the other scalars. Mapping tables for the 49 declared writers, 13 readers, 21 undeclared users and every named attribute; undo, PLY, LAS, E57, USD and Python. Direction and four decisions taken 2026-12-02; all four stages implemented, described in [Data Model](data_model.md#named-scalars): stage 1 (model, naming step, undo, the three scalar filters, panel rows, histogram); stage 2 (every scalar a filter writes or creates is named: after enum and bool parameters, a `name` parameter, the run for the transfers, the filter itself for the layers it creates); stage 3 (PLY both ways with the current scalar's name in a header comment and every other numeric property a stored scalar, LAS, E57 and PTX `intensity`, USD primvars by name, Python accessors); stage 4 (expressions read every scalar by name, no name is an expression variable, the three *Define Custom … Scalar Attribute* filters retired). Integer labels (decision 2) refined 2026-12-03, with their mapping tables, not implemented: float storage, a categorical flag from manifests, loaders and *Convert Scalar*, refused by default. |
 | [Coral Branch Phenotyping](proposals/coral_branch_phenotyping.md) | Mapping table for porting Yuri Andraccio's curve-skeleton branch segmentation and measurement plugin (and its three vcglib additions, redone and landed 2026-09-28). Plugin not implemented; awaiting approval; `curve skeleton` approved, five issues open. |
 | [CinoLib Port](proposals/cinolib_port.md) | Nine proposed surface filters in three stages: UV mapping, polyharmonic fields, topology and polygon tools; source-verified integration constraints and a deferred-candidate survey. Not implemented. |
@@ -62,6 +82,7 @@ Three kinds of document live here, and the distinction is worth keeping:
 | [Load Options](proposals/load_options.md) | Options an importer declares with the filter parameter schema (its third client after filters and preferences), resolved from defaults and remembered choices, recorded in the `load_mesh` action and in Python, kept on the layer so *Reload* repeats them. Opening never asks: the layer loads with the defaults and *Reload with Options...* in its context menu reads the file again with others. STL's merge preference became the first option, `io_vcg`'s. Revives legacy MeshLab's `initPreOpenParameter` without its dialog on every load. Stage 1 implemented (2026-11-28); options in the project are not. |
 | [Texture Resampling](proposals/texture_resampling.md) | Parametrization (new texture coordinates) separated from resampling (images carried from the old coordinates to the new): one resampler in vcglib, on its texture-space rasterizer, carrying every map of every material with tangent-space normals re-expressed in the new frame; every filter that changes coordinates resamples behind an option on by default, Texture Defragmentation included; *Transfer Texture from Another Layer* gains a same-faces correspondence. Fixes the lost material maps, the stale textures after xatlas or Triangle Mapping, and the two meanings of a face's texture index. Not implemented. |
 | [LAS/LAZ Support](proposals/las_support.md) | Reading and writing LAS and LAZ through LASzip (Apache-2.0, no dependencies), and a document origin kept in double precision, subtracted before the float conversion, so georeferenced coordinates survive: measured 2026-11-25, an E57 grid 1 mm apart at UTM coordinates collapses to 4 × 1 distinct positions. Classification and other fields as named attributes, a point budget by default, COPC level of detail later. The document origin is implemented for E57 (2026-11-28); `io_las` reads and writes LAS 1.0–1.4 and LAZ with the point budget, Keep GPS time and one option per field as load options (2026-11-29); extra bytes, the coordinate system's round trip and COPC are not done. |
+| [DXF and DWG Support](proposals/dxf_dwg_support.md) | Reading DXF and DWG and writing DXF through libdxfrw (GPL-2.0-or-later, despite the vcpkg port's `GPL-2.0-only`) in a new `io_dxf`: the entity mapping, blocks flattened, DXF layers kept as a per-face label, faces written as `3DFACE`. Measured on the pinned port: DXF mesh entities sound, polyface writing broken, a real AutoCAD 2013 DWG failed to read; DWG gated on an upstream-master bump. Proposed 2026-12-10. |
 | [Environment Lighting](proposals/environment_lighting.md) | Image-based lighting from equirectangular `.hdr` maps, fixed to the scene, and the PBR material replaced by metallic-roughness GGX (decided 2026-11-30): SH irradiance and a pre-filtered cubemap computed once and cached, exposure and tone mapping in the shader, environment backgrounds. Five CC0 maps shipped next to the application; a per-user asset folder (`AppDataLocation`) shared with future features; a download catalogue for Debevec's light probes, whose copyright allows no redistribution. Stages 1 and 2 implemented 2026-11-30 (asset folders, registry, five shipped maps, environment background; the PBR material lit by the map, with SH irradiance, a pre-filtered cube map and GGX); stage 3 (downloads) not. |
 | [CGAL Point Set Processing](proposals/cgal_point_set_processing.md) | Thirteen point-cloud filters from CGAL's Point Set Processing package in two stages (jet and bilateral smoothing, jet and Voronoi-covariance normals, feature edges, WLOP; then hierarchy and grid simplification, edge-aware refinement, clustering, outliers, Poisson elimination, scanline orientation of LIDAR normals), two in a third (plane structuring, Super4PCS), and a `@pointSpacing` bound token measured at 0.14 s per million points. Plan, order, the token and upsampling as `Refine` approved 2026-12-03; stage 1 and the token implemented the same day, stage 2 (with *Keep scan direction* in `io_las`) on 2026-12-04, plane detection and structuring on 2026-12-05; the OpenGR aligners in `filter_opengr` (Super4PCS, 4PCS, then 3PCS, renamed *by Congruent Point Sets*) on 2026-12-06. |
 | [Coarse Alignment Methods](proposals/coarse_alignment_methods.md) | OpenGR's congruent-set matching (Super4PCS, 4PCS, 3PCS) as the first-pose step of the multi-scan aligners, today FPFH-only: a registry of coarse methods next to `AlignmentLayers`, listed through an `@coarseAligners` enum source, recommended over a direct Open3D-to-OpenGR call. Proposed 2026-12-06. |

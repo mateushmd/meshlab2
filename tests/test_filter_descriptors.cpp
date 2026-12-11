@@ -11,6 +11,7 @@
 
 #include "document.h"
 #include "filterpresentation.h"
+#include "mathmarkdownrenderer.h"
 #include "meshscalars.h"
 #include "filtercategories.h"
 #include "selectionscope.h"
@@ -618,6 +619,16 @@ void FilterDescriptorTests::checkHelpText(const MeshFilterDescriptor &d,
     checkHtml(d.longDescriptionMarkdown, QStringLiteral("longDescriptionMarkdown"));
     for (const auto &p : d.parameters)
         checkHtml(p.helpMarkdown, QStringLiteral("help for parameter '%1'").arg(p.id));
+
+    // A formula the help's parser (JKQTMathText) rejects is shown as its raw LaTeX source,
+    // which nothing else notices: Compute Sphere Accessibility shipped \lVert ... \rVert,
+    // a standard command this parser does not know. The check is the renderer's own, so it
+    // agrees with the help by construction. Only the long description is drawn with math;
+    // parameter help is plain text.
+    for (const QString &formula : MathMarkdownRenderer::unrenderableFormulas(d.longDescriptionMarkdown)) {
+        problems << QStringLiteral("longDescriptionMarkdown has a formula the help cannot draw, "
+                                   "shown as raw LaTeX instead: %1").arg(formula);
+    }
 
     // A publication belongs in the manifest's references, attached with referenceIds, which
     // the help, the [bib]/[doi]/[web] buttons and references.bib are all generated from; a
@@ -1261,17 +1272,9 @@ QTEST_MAIN(FilterDescriptorTests)
 void FilterDescriptorTests::searchRanksTheReferenceQueries()
 {
     const auto ranked = [&](const QString &query) {
-        const QStringList terms = FilterPresentation::tokenize(query);
-        std::vector<std::pair<FilterPresentation::SearchRank, QString>> hits;
-        for (const auto &info : m_infos) {
-            if (const auto rank = FilterPresentation::rank(info, terms))
-                hits.emplace_back(*rank, info.descriptor.name);
-        }
-        std::stable_sort(hits.begin(), hits.end(),
-                         [](const auto &a, const auto &b) { return a.first < b.first; });
         QStringList names;
-        for (const auto &hit : hits)
-            names << hit.second;
+        for (size_t i : FilterPresentation::search(m_infos, FilterPresentation::tokenize(query)))
+            names << m_infos[i].descriptor.name;
         return names;
     };
 

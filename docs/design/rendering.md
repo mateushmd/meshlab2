@@ -28,7 +28,7 @@ Schema (`kind = "MeshLab.RenderState"`, `version = 1`) includes:
 - `trackball`: same trackball payload used by camera JSON (`center`, `rotation_xyzw`, `distance`, `radius`, `fov_y_degrees`, near-clip and gizmo fields, and `projection`: `"orthographic"`, omitted for the default `"perspective"`; see [Orthographic projection](#orthographic-projection))
 - `render_settings`: sparse `GlobalRenderSettings` payload (background, histogram settings, UV options, current-mesh highlight settings, etc.; default-valued fields are omitted)
 - `mesh_visibility`: per-view visibility bool array, emitted only when at least one mesh is hidden in the view
-- `mesh_render_modes`: array of `{ mesh_id, settings }`, where `settings` is a sparse `PerMeshRenderSettings` payload
+- `mesh_render_modes`: array of `{ mesh_id, settings }`, where `settings` is a sparse `PerMeshRenderSettings` payload against the mode the mesh gets on load (`RenderWidget::defaultRenderModeForMesh`: points for a point cloud, edges for a polyline, the wireframe on a small mesh). A mesh left out, or the keys an entry leaves out, keep that mode, so a partial state such as `{"show_wire": false}` changes only what it names. `tests/render_probes/default_render_modes` checks this.
 - `current_mesh_index`, `current_raster_index`, `current_layer_kind`
 - `viewport_px`: informational viewport size metadata
 
@@ -325,7 +325,7 @@ MoltenVK and the other backends let it pass. The validation layer reports it as
 `VUID-vkCmdDraw-None-07832`; see [Diagnosing Another Machine](#diagnosing-another-machine)
 for running with it.
 
-Main pass draw order: scene background · opaque fill · solid cut · transparent fill · wire · edges · bbox · points · reference grid · raster camera frustums · decorators · depth-cued tool guides · raster image (`RasterImage` mode only: an overlay with no depth test, faded by the raster opacity) · trackball gizmo · current-mesh outline/debug composite · selection overlay · tool loupes · 2D informational/tool overlays.
+Main pass draw order: scene background · opaque fill · wire, edges, bbox, points of the layers with an opaque fill · solid cut · transparent fill · wire, edges, bbox, points of the layers with a transparent fill · reference grid · raster camera frustums · decorators · depth-cued tool guides · raster image (`RasterImage` mode only: an overlay with no depth test, faded by the raster opacity) · trackball gizmo · current-mesh outline/debug composite · selection overlay · tool loupes · 2D informational/tool overlays.
 
 ## `Scene3D` Pass Details
 
@@ -456,7 +456,8 @@ pixel rather than built as geometry, in two draws after all the fills
    negative without wrapping into the range tested next.
 2. *Cap.* `ClipPlane::capQuad` — the square the plane gizmo spans, which covers every point
    where the plane can meet the scene's box — drawn where the stored value exceeds the bias,
-   depth-tested and depth-writing.
+   depth-tested and depth-writing, blended by the alpha of `clipPlaneSolidCutColor` (half by
+   default, so the inside of the solid shows through the cut).
 
 Seen from the discarded side, a ray through a point of the cut that lies inside a closed
 solid leaves it once more than it enters, so the count is positive exactly on the cross-

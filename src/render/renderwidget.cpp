@@ -588,9 +588,15 @@ RenderWidget::RenderWidget(Document *doc, QWidget *parent)
     // The grid's look is read from the preferences every frame; this is what makes a change in the
     // dialog show without waiting for something else to repaint.
     connect(&Preferences::instance(), &Preferences::changed, this,
-            [this](const QString &id, const QVariant &) {
-        if (id.startsWith(QLatin1String("view.grid.")) || id == QLatin1String("render.pointPrimitive"))
+            [this](const QString &id, const QVariant &value) {
+        // The near plane sets depth precision, so a change has to show in the open views: it is
+        // the value you tune while looking at the flicker it is meant to cure.
+        if (id == QLatin1String("view.nearClipRatio")) {
+            m_trackball.setNearClipRatio(float(value.toDouble()));
             update();
+        } else if (id.startsWith(QLatin1String("view.grid.")) || id == QLatin1String("render.pointPrimitive")) {
+            update();
+        }
     });
 
     setFocusPolicy(Qt::StrongFocus); // receive key events for interactive tools
@@ -1189,7 +1195,6 @@ QString RenderWidget::renderStateJson() const
 {
     const ViewTrackball::State defaultTrackball;
     const RenderSettings defaultRenderSettings;
-    const PerMeshRenderSettings defaultPerMeshSettings;
 
     QJsonObject root;
     root.insert(QStringLiteral("kind"), QStringLiteral("MeshLab.RenderState"));
@@ -1234,7 +1239,10 @@ QString RenderWidget::renderStateJson() const
         const auto it = m_meshRenderModes.find(meshId);
         if (it == m_meshRenderModes.end())
             continue;
-        const QJsonObject sparseSettings = RenderSettingsJson::perMeshSettingsToJson(it->second, &defaultPerMeshSettings);
+        // Sparse against the mode the mesh gets on load, as applyRenderStateJson reads it.
+        const PerMeshRenderSettings base = m_doc
+            ? defaultRenderModeForMesh(m_doc->indexOfMeshId(meshId)) : PerMeshRenderSettings{};
+        const QJsonObject sparseSettings = RenderSettingsJson::perMeshSettingsToJson(it->second, &base);
         if (sparseSettings.isEmpty())
             continue;
         QJsonObject mode;
@@ -1334,16 +1342,18 @@ bool RenderWidget::applyRenderStateJson(const QString &jsonText, QString *errorM
         }
     }
 
+    // Every mesh starts from the mode it gets on load -- points for a point cloud, edges
+    // for a polyline -- and an entry's settings change only the keys it gives. Starting
+    // from the bare struct instead drew a point cloud with fill only: nothing at all.
     std::unordered_map<std::uint64_t, PerMeshRenderSettings> parsedMeshModes;
     if (m_doc) {
         for (int i = 0; i < m_doc->meshCount(); ++i)
-            parsedMeshModes[m_doc->mesh(i).meshId] = PerMeshRenderSettings{};
+            parsedMeshModes[m_doc->mesh(i).meshId] = defaultRenderModeForMesh(i);
     }
     if (root.contains(QStringLiteral("mesh_render_modes"))) {
         const QJsonValue value = root.value(QStringLiteral("mesh_render_modes"));
         if (!value.isArray())
             return fail(tr("Invalid render-state JSON: 'mesh_render_modes' must be an array."));
-        parsedMeshModes.clear();
         const QJsonArray arr = value.toArray();
         for (const QJsonValue &entryVal : arr) {
             if (!entryVal.isObject())
@@ -1359,7 +1369,8 @@ bool RenderWidget::applyRenderStateJson(const QString &jsonText, QString *errorM
             const QJsonValue settingsValue = entry.value(QStringLiteral("settings"));
             if (!settingsValue.isObject())
                 return fail(tr("Invalid render-state JSON: mesh_render_modes.settings must be an object."));
-            PerMeshRenderSettings settings;
+            const int meshIndex = m_doc ? m_doc->indexOfMeshId(meshId) : -1;
+            PerMeshRenderSettings settings = defaultRenderModeForMesh(meshIndex);
             QString parseMsg;
             if (!RenderSettingsJson::parsePerMeshSettings(settingsValue.toObject(), settings, &parseMsg))
                 return fail(parseMsg);
