@@ -95,6 +95,8 @@ const ThirdPartyEntry kGeometryLibraries[] = {
     { "TrueForm", "https://github.com/polydera/trueform",
       QT_TR_NOOP("Booleans, remeshing, signed distance, isocontours and a second OBJ/STL "
                  "reader. Separately licensed — see the license note below.") },
+    { "OpenVDB", "https://openvdb.org", 
+      QT_TR_NOOP("Sparse volumetric grids and level sets.") },
 };
 
 const ThirdPartyEntry kFocusedPackages[] = {

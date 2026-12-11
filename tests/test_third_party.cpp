@@ -53,6 +53,7 @@ const QHash<QString, QString> &aboutName()
         { QStringLiteral("libigl"),                       QStringLiteral("libigl") },
         { QStringLiteral("geogram"),                      QStringLiteral("Geogram") },
         { QStringLiteral("embree"),                       QStringLiteral("Embree") },
+        { QStringLiteral("openvdb"),                      QStringLiteral("OpenVDB") },
         // Vendored trees (plugins/*/upstream, plugins/*/Src)
         { QStringLiteral("filter_zippering"),             QStringLiteral("ZipPack") },
         { QStringLiteral("filter_bpa"),                   QStringLiteral("BPA") },
