@@ -75,15 +75,27 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        # All five present: sign and notarize. None (a fork): build an unsigned, ad-hoc
+        # signed DMG. Only some: a misconfiguration, so fail as before.
         run: |
+          missing=()
           for name in \
             MACOS_CERTIFICATE_P12 \
             MACOS_CERTIFICATE_PASSWORD \
             APPLE_API_KEY_ID \
             APPLE_API_ISSUER_ID \
             APPLE_API_PRIVATE_KEY; do
-            [ -n "${!name}" ] || { echo "Missing repository secret: $name" >&2; exit 1; }
+            [ -n "${!name}" ] || missing+=("$name")
           done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "MACOS_SIGNING=true" >> "$GITHUB_ENV"
+          elif [ "${#missing[@]}" -eq 5 ]; then
+            echo "::warning::No signing secrets: building an unsigned DMG, without notarization."
+            echo "MACOS_SIGNING=false" >> "$GITHUB_ENV"
+          else
+            echo "Missing repository secret(s): ${missing[*]}" >&2
+            exit 1
+          fi
 
       - name: Install macOS build dependencies
         run: |
@@ -252,6 +264,7 @@ jobs:
           echo "artifact_stem=$STEM" >> "$GITHUB_OUTPUT"
 
       - name: Import Developer ID certificate
+        if: env.MACOS_SIGNING == 'true'
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -281,7 +294,7 @@ jobs:
           echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "SIGNING_CERTIFICATE_PATH=$CERTIFICATE_PATH" >> "$GITHUB_ENV"
 
-      - name: Package signed DMG
+      - name: Package DMG
         env:
           RELEASE_ARTIFACT_STEM: ${{ steps.release-metadata.outputs.artifact_stem }}
         run: |
@@ -292,14 +305,18 @@ jobs:
           DMGBUILD="$RUNNER_TEMP/dmgbuild/bin/dmgbuild" ./scripts/package-macos-dmg.sh \
             --no-build \
             --build-dir "$BUILD_DIR" \
-            --sign-identity "$MACOS_SIGNING_IDENTITY"
-          PACKAGED_DMG="$GITHUB_WORKSPACE/$BUILD_DIR/$APP_NAME-macos-$(uname -m).dmg"
-          [ -f "$PACKAGED_DMG" ] || { echo "Signed DMG was not produced" >&2; exit 1; }
+            --sign-identity "${MACOS_SIGNING_IDENTITY:-}"
+          # Without an identity the script signs ad hoc and names the image *-unsigned.dmg.
+          SUFFIX=""
+          [ "$MACOS_SIGNING" = true ] || SUFFIX="-unsigned"
+          PACKAGED_DMG="$GITHUB_WORKSPACE/$BUILD_DIR/$APP_NAME-macos-$(uname -m)$SUFFIX.dmg"
+          [ -f "$PACKAGED_DMG" ] || { echo "DMG was not produced: $PACKAGED_DMG" >&2; exit 1; }
           DMG_PATH="$GITHUB_WORKSPACE/$BUILD_DIR/$RELEASE_ARTIFACT_STEM.dmg"
           mv "$PACKAGED_DMG" "$DMG_PATH"
           echo "DMG_PATH=$DMG_PATH" >> "$GITHUB_ENV"
 
       - name: Notarize and staple DMG
+        if: env.MACOS_SIGNING == 'true'
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
