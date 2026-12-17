@@ -5,7 +5,7 @@
 
 class MeshFilterPluginManager;
 
-class TestFilterPlugin final : public MeshFilterPlugin
+class OpenVDBFilterPlugin final : public MeshFilterPlugin
 {
 public:
     QString pluginId() const override;
@@ -16,4 +16,4 @@ public:
         Document &doc) const override;
 };
 
-void registerTestFilterPlugin(MeshFilterPluginManager &pluginManager);
+void registerOpenVDBFilterPlugin(MeshFilterPluginManager &pluginManager);

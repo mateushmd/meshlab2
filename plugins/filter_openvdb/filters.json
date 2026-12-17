@@ -1,0 +1,97 @@
+{
+  "pluginId": "meshlab2.filter.openvdb",
+  "filters": [
+    {
+      "id": "create_super_ellipsoid",
+      "categories": ["Creation/Primitives"],
+      "name": "Create Super Ellipsoid",
+      "pythonName": "create_super_ellipsoid",
+      "shortDescription": "Creates a super ellipsoid.",
+      "longDescriptionMarkdown": "Creates a super ellipsoid, no secret.",
+      "tags": [
+        "create"
+      ],
+      "inputDomain": "None",
+      "outputDomain": "NewMeshes",
+      "inputRequirements": {},
+      "outputTag": "SuperEllipsoid",
+      "parameters": [
+        {
+          "id": "resolution",
+          "label": "Resolution",
+          "help": "Resolution of the super ellipsoid.",
+          "group": "main",
+          "type": "int",
+          "default": 64,
+          "min": 8,
+          "max": 256
+        }
+      ]
+    },
+    {
+      "id": "remesh_uniformly_by_volumetric_resampling_openvdb",
+      "categories": ["Meshing/Remeshing"],
+      "name": "Remesh Uniformly by Volumetric Resampling (OpenVDB)",
+      "pythonName": "remesh_uniformly_by_volumetric_resampling_openvdb",
+      "shortDescription": "Build an offset mesh from a sparse signed distance field computed with OpenVDB.",
+      "longDescriptionMarkdown": "Create a new mesh that is a resampled version of the current one.\\\nThe mesh is converted into an OpenVDB narrow-band level set, a sparse grid in which each voxel near the surface stores its signed distance from it. The resampled surface is extracted from that grid at the requested offset, with optional adaptive simplification of flat regions.",
+      "tags": [
+        "sampling",
+        "resampling",
+        "offset",
+        "level set",
+        "openvdb"
+      ],
+      "inputDomain": "SingleMesh",
+      "outputDomain": "NewMeshes",
+      "inputRequirements": {
+        "requireVertices": true,
+        "requireFaces": true
+      },
+      "outputTag": "resampled",
+      "parameters": [
+        {
+          "id": "CellSize",
+          "label": "Precision",
+          "help": "Voxel size of the distance grid. Smaller voxels give more precise results at higher cost.",
+          "group": "main",
+          "type": "absperc",
+          "default": "@bboxDiag01",
+          "min": 0.0,
+          "max": "@bboxDiag",
+          "decimals": 6
+        },
+        {
+          "id": "Offset",
+          "label": "Offset",
+          "help": "Offset of the extracted surface relative to the original mesh. Positive values grow the surface outward.",
+          "group": "main",
+          "type": "absperc",
+          "default": 0.0,
+          "min": "@negBboxDiagTenth",
+          "max": "@bboxDiagTenth",
+          "decimals": 6
+        },
+        {
+          "id": "absDist",
+          "label": "Absolute Distance",
+          "help": "Use an unsigned distance field to create an inner and outer shell around the input mesh. Requires a positive offset.",
+          "group": "main",
+          "type": "bool",
+          "default": false
+        },
+        {
+          "id": "adaptivity",
+          "label": "Adaptivity",
+          "help": "How much flat regions of the result are simplified: 0 keeps a uniform mesh, values toward 1 use fewer, larger faces where the surface is flat.",
+          "group": "advanced",
+          "type": "double",
+          "default": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "decimals": 3
+        }
+      ]
+    }
+  ]
+}
