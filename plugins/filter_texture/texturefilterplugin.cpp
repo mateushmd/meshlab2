@@ -9,6 +9,9 @@
 #include "textureassociationutils.h"
 #include "textureresampling.h"
 #include "texture_packer.hpp"
+#include "uvlayer.h"
+#include "uvlayoutsvg.h"
+#include "lengthunit.h"
 #include <vcg/complex/append.h>
 #include <vcg/complex/algorithms/clean.h>
 #include <vcg/complex/algorithms/attribute_seam.h>
@@ -21,6 +24,7 @@
 #include <vcg/complex/algorithms/update/selection.h>
 #include <vcg/complex/algorithms/update/topology.h>
 #include <vcg/complex/algorithms/update/texture.h>
+#include <vcg/space/triangle2_packer.h>
 #include <wrap/io_trimesh/io_mask.h>
 #include <QDir>
 #include <QFileInfo>
@@ -50,6 +54,7 @@ constexpr QLatin1StringView kFilterTransferToTexture("transfer_vertex_attributes
 constexpr QLatin1StringView kFilterTextureToTexture("transfer_texture_from_another_layer");
 constexpr QLatin1StringView kFilterObjectToTangentNormal("convert_object_space_normal_map_to_tangent_space");
 constexpr QLatin1StringView kFilterPackTextures("pack_texture_images");
+constexpr QLatin1StringView kFilterExportUvLayoutSvg("export_uv_layout_to_svg");
 
 using Mask = vcg::tri::io::Mask;
 namespace Tex = TextureAssociationUtils;
@@ -609,6 +614,59 @@ MeshFilterRunResult TextureFilterPlugin::runFilter(
         return result;
     }
 
+    if (filterId == QString::fromLatin1(kFilterExportUvLayoutSvg)) {
+        const QString path = params.getFileSave(QStringLiteral("output_file")).trimmed();
+        if (path.isEmpty())
+            return fail(QObject::tr("No SVG output file selected."));
+        UvLayoutSvg::Options options;
+        options.trueSize = params.getEnum(QStringLiteral("size")) == QStringLiteral("true_size");
+        const QString unitId = params.getEnum(QStringLiteral("mesh_unit"));
+        LengthUnit unit = unitId == QStringLiteral("document") ? doc.unit() : LengthUnits::fromScriptId(unitId);
+        QStringList notes;
+        if (options.trueSize && unit == LengthUnit::Unknown) {
+            unit = LengthUnit::Millimeter;
+            notes << QObject::tr("The document unit is not set: the coordinates were taken as millimetres.");
+        }
+        options.mmPerUnit = LengthUnits::metersPer(unit) * 1000.0;
+        options.ratio = params.getDouble(QStringLiteral("scale_ratio"));
+        options.pageMm = QSizeF(params.getDouble(QStringLiteral("page_width")), params.getDouble(QStringLiteral("page_height")));
+        options.marginMm = params.getDouble(QStringLiteral("margin"));
+        options.spacingMm = params.getDouble(QStringLiteral("spacing"));
+        options.tabMm = params.getDouble(QStringLiteral("tab_depth"));
+        options.labelMm = params.getDouble(QStringLiteral("label_size"));
+        options.minFoldDeg = params.getDouble(QStringLiteral("min_fold_angle"));
+
+        UvLayerUtils::UvLayer layer;
+        QString error = UvLayerUtils::buildUvLayer(entry, 0, 0, layer, false, true);
+        UvLayoutSvg::Report report;
+        if (error.isEmpty())
+            error = UvLayoutSvg::write(layer.mesh, path, options, report);
+        if (!error.isEmpty())
+            return fail(error);
+
+        MeshFilterRunResult result;
+        result.success = true;
+        result.documentModified = false;
+        result.infoMessages = notes;
+        result.infoMessages << QObject::tr("Exported %1 piece(s) with %2 seam pair(s) on %3 page(s): %4.")
+            .arg(report.pieces).arg(report.seamPairs).arg(report.files.size()).arg(report.files.join(QStringLiteral(", ")));
+        if (report.missingTabs > 0)
+            result.infoMessages << QObject::tr("%1 seam pair(s) have no glue tab: none fitted on either side.").arg(report.missingTabs);
+        if (report.skippedFaces > 0)
+            result.infoMessages << QObject::tr("%1 face(s) without UV area or 3D size were not drawn.").arg(report.skippedFaces);
+        if (options.trueSize && report.maxStretch > 0.01)
+            result.infoMessages << QObject::tr("The layout is not isometric: edges depart up to %1% from their piece's scale, "
+                                               "so the pieces will not fold back exactly into the mesh.")
+                                       .arg(report.maxStretch * 100, 0, 'f', 1);
+        result.outputValues["files"] = report.files;
+        result.outputValues["pages"] = qlonglong(report.files.size());
+        result.outputValues["pieces"] = qlonglong(report.pieces);
+        result.outputValues["seam_pairs"] = qlonglong(report.seamPairs);
+        result.outputValues["missing_tabs"] = qlonglong(report.missingTabs);
+        result.outputValues["max_stretch"] = report.maxStretch;
+        return result;
+    }
+
     if (filterId == QString::fromLatin1(kFilterWedgeToVertex)) {
         if (mesh.VN() <= 0 || mesh.FN() <= 0)
             return fail(QObject::tr("Current mesh must have vertices and faces."));
@@ -730,7 +788,8 @@ MeshFilterRunResult TextureFilterPlugin::runFilter(
         const int pixelBorder = params.getInt(QStringLiteral("border"));
         const QString methodId = params.getEnum(QStringLiteral("method"));
         const bool advanced = (methodId == QStringLiteral("space_optimizing"));
-        if (!advanced && methodId != QStringLiteral("basic"))
+        const bool isometric = (methodId == QStringLiteral("isometric"));
+        if (!advanced && !isometric && methodId != QStringLiteral("basic"))
             return fail(QObject::tr("Unsupported parametrization method '%1'.").arg(methodId));
 
         if (textDim <= 0)
@@ -745,7 +804,36 @@ MeshFilterRunResult TextureFilterPlugin::runFilter(
         const TextureResampling::ParametrizationChange textures =
             TextureResampling::beginParametrizationChange(entry, params.getBool(QStringLiteral("resampleTextures"), true));
 
-        if (advanced) {
+        if (isometric) {
+            // Each face is its own chart, laid flat with its true edge lengths; the packer then
+            // rotates the charts and scales all of them by one factor, so no face is distorted.
+            if (pixelBorder >= textDim)
+                return fail(QObject::tr("Inter-Triangle border is too much."));
+            using Packer = vcg::Triangle2Packer<float>;
+            std::vector<Packer::Triangle2x> tris;
+            std::vector<VCGFace *> faces;
+            tris.reserve(size_t(mesh.FN()));
+            faces.reserve(size_t(mesh.FN()));
+            for (VCGFace &f : mesh.face) {
+                if (f.IsD())
+                    continue;
+                const vcg::Point3f e1 = f.cP(1) - f.cP(0), e2 = f.cP(2) - f.cP(0);
+                const float len = e1.Norm();
+                const float x = len > 0 ? (e1 * e2) / len : 0.0f;
+                const float y = len > 0 ? (e1 ^ e2).Norm() / len : 0.0f;
+                tris.push_back({ vcg::Point2f(0, 0), vcg::Point2f(len, 0), vcg::Point2f(x, y) });
+                faces.push_back(&f);
+            }
+            std::vector<vcg::Similarity2f> transforms;
+            if (Packer::Pack(tris, float(textDim), float(pixelBorder), transforms, cb) <= 0)
+                return fail(QObject::tr("Every face is degenerate to a point: there is nothing to lay out."));
+            for (size_t i = 0; i < faces.size(); ++i)
+                for (int k = 0; k < 3; ++k) {
+                    const vcg::Point2f uv = transforms[i] * tris[i][size_t(k)] / float(textDim);
+                    faces[i]->WT(k) = VCGFace::TexCoordType(uv.X(), uv.Y());
+                    faces[i]->WT(k).N() = 0;
+                }
+        } else if (advanced) {
             const float border = float(pixelBorder) / float(textDim);
             double maxArea = -1.0;
             double minArea = DBL_MAX;
@@ -936,7 +1024,8 @@ MeshFilterRunResult TextureFilterPlugin::runFilter(
         result.success = true;
         result.documentModified = true;
         result.infoMessages = {
-            advanced
+            isometric ? QObject::tr("Generated isometric triangle-by-triangle UVs.")
+            : advanced
                 ? QObject::tr("Generated space-optimizing triangle-by-triangle UVs.")
                 : QObject::tr("Generated basic triangle-by-triangle UVs.")
         };
@@ -1303,7 +1392,7 @@ MeshFilterRunResult TextureFilterPlugin::runFilter(
         // Same faces: the current layer has the source's faces with other texture coordinates (a
         // copy re-parametrized). Each texel takes, exactly, what its face had in the source's
         // coordinates, through the shared resampler, every map of every material
-        // (docs/design/proposals/texture_resampling.md, F8); the source's materials replace the
+        // (docs/design/data_model.md#parametrization-and-resampling); the source's materials replace the
         // current layer's.
         if (filterId == QString::fromLatin1(kFilterTextureToTexture)
             && params.getEnum(QStringLiteral("correspondence")) == QStringLiteral("same_faces")) {

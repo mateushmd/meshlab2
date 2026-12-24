@@ -11,6 +11,7 @@
 #include "filedialogdirectory.h"
 #include "renderwidget.h"
 #include "snapshotdialog.h"
+#include "scalarimageviewdialog.h"
 #include "viewsplitterlayout.h"
 #include "interactivetool.h"
 #include "layerwidget.h"
@@ -626,6 +627,16 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_layerWidget, &LayerWidget::saveMeshRequested, this, &MainWindow::saveCurrentMesh);
     connect(m_layerWidget, &LayerWidget::reloadMeshRequested, this, &MainWindow::reloadCurrentMesh);
     connect(m_layerWidget, &LayerWidget::reloadMeshWithOptionsRequested, this, &MainWindow::reloadCurrentMeshWithOptions);
+    // The rows' opacity sliders are the active view's, as the render panel is.
+    m_layerWidget->setOpacityAccess(
+        [this](CurrentLayerKind kind, int index) {
+            const RenderWidget *view = currentRenderWidget();
+            return view ? view->layerOpacity(kind, index) : 1.0f;
+        },
+        [this](CurrentLayerKind kind, int index, float opacity) {
+            if (RenderWidget *view = currentRenderWidget())
+                view->setLayerOpacity(kind, index, opacity);
+        });
     m_layerDock = new QDockWidget(tr("Layers"), this);
     m_layerDock->setWidget(m_layerWidget);
 
@@ -1757,6 +1768,10 @@ RenderWidget *MainWindow::createRenderWidget(QSplitter *parentSplitter)
         setCurrentRenderWidget(activatedView);
     });
     connect(view, &RenderWidget::toolExitRequested, this, &MainWindow::exitActiveTool);
+    connect(view, &RenderWidget::layerOpacityChanged, this, [this, view] {
+        if (view == currentRenderWidget() && m_layerWidget)
+            m_layerWidget->refreshOpacities();
+    });
     connect(view, &RenderWidget::cameraStateChanged, this, [this](RenderWidget *sourceView) {
         for (RenderWidget *peer : m_renderWidgets) {
             if (peer != sourceView && peer->showViewFrustumsEnabled())
@@ -1869,6 +1884,8 @@ void MainWindow::setCurrentRenderWidget(RenderWidget *view)
     m_currentRenderWidget = view;
     updateCurrentViewBorder();
     syncDocumentVisibilityFromCurrentView();
+    if (m_layerWidget)
+        m_layerWidget->refreshOpacities();
     // The tool stays pinned to its owner view; it's only live while that view is
     // the current one, so other views remain plain trackball inspectors.
     if (m_toolOwnerView)
@@ -2801,6 +2818,11 @@ void MainWindow::executeFilter(
 
 void MainWindow::applyFilterResultToViews(const MeshFilterRunResult &result)
 {
+    if (result.scalarImagePreview) {
+        auto *viewer = new ScalarImageViewDialog(result.scalarImagePreview, this);
+        viewer->show();
+    }
+
     if (!result.cameraState.isEmpty()) {
         ViewTrackball::State camera;
         QString error;
@@ -3019,17 +3041,36 @@ void MainWindow::saveProjectAs()
     }
 }
 
+// The snapshot dialog's first proposal: "<mesh>_snapshot_NNN.png" in the remembered snapshot
+// folder, named after the current mesh's file (its layer name for a mesh never saved), with
+// the lowest three-digit number that does not overwrite a file already there.
+static QString proposedSnapshotPath(const Document *doc)
+{
+    QString stem;
+    const int index = doc ? doc->currentMeshIndex() : -1;
+    if (index >= 0) {
+        const Document::MeshEntry &mesh = doc->mesh(index);
+        stem = QFileInfo(mesh.sourcePath.isEmpty() ? mesh.name : mesh.sourcePath).completeBaseName();
+    }
+    if (stem.isEmpty())
+        stem = QStringLiteral("snapshot");
+
+    const QDir directory(FileDialogDirectory::startingDirectory(QStringLiteral("snapshot")));
+    for (int n = 0;; ++n) {
+        const QString path = directory.filePath(
+            QStringLiteral("%1_snapshot_%2.png").arg(stem).arg(n, 3, 10, QLatin1Char('0')));
+        if (!QFileInfo::exists(path))
+            return path;
+    }
+}
+
 void MainWindow::saveSnapshotPng()
 {
     RenderWidget *view = currentRenderWidget();
     if (!view)
         return;
 
-    SnapshotDialog dialog(
-        view,
-        FileDialogDirectory::startingPath(QStringLiteral("snapshot"),
-                                          QStringLiteral("snapshot.png")),
-        this);
+    SnapshotDialog dialog(view, proposedSnapshotPath(m_doc), this);
     if (dialog.exec() != QDialog::Accepted)
         return;
 

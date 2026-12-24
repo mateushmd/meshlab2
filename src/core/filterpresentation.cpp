@@ -181,7 +181,7 @@ const QHash<QString, QStringList> &searchAliases()
             { "commit", "freeze" },
             { "register registration fit", "align" },
             { "decimate decimation reduce", "simplify" },
-            { "retriangulate", "remesh" },
+            { "retriangulate retopologize retopology retopo", "remesh" },
             { "denoise fair blur relax", "smooth" },
             { "unwrap parameterize parameterization", "parametrize parametrization" },
             { "flatten", "parametrize transfer" },
@@ -198,6 +198,7 @@ const QHash<QString, QStringList> &searchAliases()
             { "relabel", "rename" },
             { "draw snapshot screenshot", "render" },
             { "insert imprint conform", "embed" },
+            { "sort optimize", "reorder" },
             { "upsample upsampling densify", "refine" },
             // Nouns and spellings: vocabulary.md, "Search aliases".
             { "position positions", "coordinates" },
@@ -212,6 +213,36 @@ const QHash<QString, QStringList> &searchAliases()
             { "pointcloud points", "point cloud" },
             { "isoline contour", "isocontour" },
             { "hole holes", "boundary" },
+            // Modeling-community words (Blender, Maya, ZBrush): vocabulary.md, "Search aliases".
+            { "subsurf", "subdivide" },
+            { "triangulate triangulation", "triangles" },
+            { "quadrangulate quadrangulation quadify", "quad" },
+            { "csg", "union difference intersection" },
+            { "subtract subtraction", "difference" },
+            { "combine", "merge union" },
+            { "doubles dedupe deduplicate", "duplicate" },
+            { "loose", "isolated unreferenced connected" },
+            { "island islands", "chart" },
+            { "voxel voxelize voxelise voxelization", "volumetric" },
+            { "recalculate recalc", "compute" },
+            { "ngon ngons", "polygon" },
+            { "polys", "face polygon" },
+            { "tris", "face" },
+            { "icosphere uvsphere", "sphere" },
+            { "lod", "simplify" },
+            { "jitter", "displace noise" },
+            // Scanning and photogrammetry (CloudCompare, Metashape), and Python libraries
+            // (Open3D, PCL, trimesh): vocabulary.md, "Search aliases".
+            { "deviation compare c2c c2m", "distance hausdorff" },
+            { "subsample downsample", "sample simplify" },
+            { "crop clip", "trim" },
+            { "slice bisect", "section trim" },
+            { "stitch coregister", "align" },
+            { "fusion fuse", "volumetric merge" },
+            { "voxelgrid", "voxel" },
+            { "estimate estimation", "compute" },
+            { "rescale", "scale" },
+            { "lowpoly", "simplify" },
         };
         QHash<QString, QStringList> out;
         for (const auto &[typed, targets] : table) {

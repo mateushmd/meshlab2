@@ -57,6 +57,8 @@ const QHash<QString, QString> &aboutName()
         // Vendored trees (plugins/*/upstream, plugins/*/Src)
         { QStringLiteral("filter_zippering"),             QStringLiteral("ZipPack") },
         { QStringLiteral("filter_bpa"),                   QStringLiteral("BPA") },
+        { QStringLiteral("filter_hoppe"),                 QStringLiteral("Mesh Processing Library") },
+        { QStringLiteral("filter_unfolding"),             QStringLiteral("Unfolding") },
         { QStringLiteral("filter_instant_meshes"),        QStringLiteral("Instant Meshes") },
         { QStringLiteral("filter_isoparam"),              QStringLiteral("Isoparametrization") },
         { QStringLiteral("filter_screened_poisson"),      QStringLiteral("PoissonRecon") },
@@ -64,6 +66,7 @@ const QHash<QString, QString> &aboutName()
                                                           QStringLiteral("Texture Defragmentation") },
         { QStringLiteral("filter_xatlas"),                QStringLiteral("xatlas") },
         { QStringLiteral("filter_open3d"),                QStringLiteral("Open3D") },
+        { QStringLiteral("filter_rematching"),            QStringLiteral("ReMatching") },
     };
     return table;
 }
@@ -86,6 +89,7 @@ const QHash<QString, QString> &notGeometry()
         { QStringLiteral("xerces-c"),       QStringLiteral("XML, required by libE57Format") },
         { QStringLiteral("rapidobj"),       QStringLiteral("OBJ file format") },
         { QStringLiteral("stb"),            QStringLiteral("image loading and writing") },
+        { QStringLiteral("opencv4"),        QStringLiteral("image filtering for the image comparison metrics (SSIM)") },
         { QStringLiteral("muparser"),       QStringLiteral("expression evaluation for the expression filters") },
         { QStringLiteral("glm"),            QStringLiteral("vector and matrix types") },
         { QStringLiteral("tbb"),            QStringLiteral("threading, used through other libraries") },

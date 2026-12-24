@@ -3,6 +3,8 @@
 // which linked against the whole app and so was never covered; extracted, it needs
 // only Document + Qt Widgets and can be exercised directly.
 #include "parameterformbuilder.h"
+#include "meshfilterpanel.h"
+#include "filterpresentation.h"
 
 #include "document.h"
 #include "vcgmesh.h"
@@ -91,6 +93,7 @@ private slots:
     void optionalMeshReferenceOffersNone();
     void textureReferenceNamesItsZeroChoice();
     void visibilitySetParametersOfferTheSetsByName();
+    void filterPanelWidthDoesNotFollowItsTexts();
 };
 
 void ParameterFormTests::buildsEditorsFromDefaults()
@@ -757,6 +760,31 @@ void ParameterFormTests::anAbsolutePercentageNamesTheDocumentsUnit()
     bareBuilder.build({ radius });
     QCOMPARE(bareBuilder.bindingById(QStringLiteral("radius"))->editor->findChildren<QLabel *>()[0]->text(),
              QStringLiteral("abs"));
+}
+
+// The panel's texts wrap: the filter whose "Modifies:" and "Removes:" lines are the longest must not make the panel wider than its parameters need. Unwrapped, that one
+// line once widened the whole dock to most of the window.
+void ParameterFormTests::filterPanelWidthDoesNotFollowItsTexts()
+{
+    Document doc;
+    const auto effects = [](const MeshFilterDescriptor &d) {
+        return FilterPresentation::modifiedDataLabels(d.outputModifies + d.outputDrops).join(QStringLiteral(", "));
+    };
+    const std::vector<Document::FilterInfo> infos = doc.filterInfos(); // widest points into it
+    const Document::FilterInfo *widest = nullptr;
+    for (const Document::FilterInfo &info : infos)
+        if (!widest || effects(info.descriptor).size() > effects(widest->descriptor).size())
+            widest = &info;
+    // Long enough that one unwrapped line would be wider than the bound below.
+    QVERIFY(widest && effects(widest->descriptor).size() >= 80);
+    MeshFilterPanel panel(&doc);
+    panel.reloadFilters();
+    panel.selectFilterByKey(widest->key);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    const int width = panel.minimumSizeHint().width();
+    QVERIFY2(width < 500, qPrintable(QStringLiteral("%1 makes the panel at least %2 px wide")
+                                         .arg(widest->descriptor.id).arg(width)));
 }
 
 QTEST_MAIN(ParameterFormTests)

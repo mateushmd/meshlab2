@@ -238,6 +238,9 @@ void MeshFilterPanel::buildUi()
 
     m_filterModifiesLabel = new QLabel(m_parametersPage);
     m_filterModifiesLabel->setVisible(false);
+    // Wrapped like the description: unwrapped, a filter that modifies a dozen kinds of data
+    // made the label's one line the panel's minimum width, and widened the whole dock.
+    m_filterModifiesLabel->setWordWrap(true);
     {
         QFont f = m_filterModifiesLabel->font();
         f.setFamily(QStringLiteral("Courier New, Courier, monospace"));
@@ -575,16 +578,20 @@ void MeshFilterPanel::openFilterAtIndex(int filterIndex)
     m_currentFilterKey = info.key;
     m_filterTitleLabel->setText(info.descriptor.name);
     m_filterDescriptionLabel->setText(info.descriptor.shortDescription);
-    const QStringList &mods = info.descriptor.outputModifies;
-    if (!mods.isEmpty()) {
-        // Words rather than two-letter codes, matching the info dialog.
-        m_filterModifiesLabel->setText(
-            tr("Modifies: ")
-            + FilterPresentation::modifiedDataLabels(mods).join(QStringLiteral(", ")));
-        m_filterModifiesLabel->setVisible(true);
-    } else {
-        m_filterModifiesLabel->setVisible(false);
+    // Words rather than two-letter codes, matching the info dialog.
+    QStringList effects;
+    if (!info.descriptor.outputModifies.isEmpty()) {
+        effects << tr("Modifies: ")
+                       + FilterPresentation::modifiedDataLabels(info.descriptor.outputModifies)
+                             .join(QStringLiteral(", "));
     }
+    if (!info.descriptor.outputDrops.isEmpty()) {
+        effects << tr("Removes: ")
+                       + FilterPresentation::modifiedDataLabels(info.descriptor.outputDrops)
+                             .join(QStringLiteral(", "));
+    }
+    m_filterModifiesLabel->setText(effects.join(QLatin1Char('\n')));
+    m_filterModifiesLabel->setVisible(!effects.isEmpty());
     QString longDescription = info.descriptor.longDescriptionMarkdown.trimmed();
     const MeshFilterProvenance &provenance = info.descriptor.provenance;
     if (!provenance.isEmpty()) {

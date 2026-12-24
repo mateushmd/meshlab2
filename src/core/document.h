@@ -212,7 +212,7 @@ public:
     // is given, with those (one undo step, "Reload with Options", recorded as reload_mesh).
     // errorMessage as for loadMesh.
     int reloadMesh(int index, const MeshFilterParameterValues *options = nullptr, QString *errorMessage = nullptr);
-    // Scenes (docs/design/proposals/usd_support.md §5). importLayers reads every mesh, point
+    // Scenes (docs/design/data_model.md#io-model). importLayers reads every mesh, point
     // cloud and polyline of a scene file (MeshIOPlugin::holdsScenes) as a layer of its own,
     // placed by its matrix and named by its label, hidden when the scene hides it: one undo
     // step ("Import Layers"), recorded as import_layers with the options that differ from the
@@ -504,7 +504,7 @@ public:
     RasterEntry &raster(int i) { return *m_rasters[i]; }
     const RasterEntry &raster(int i) const { return *m_rasters[i]; }
     // A layer's textures are numbered once, by one rule (enforced on every import,
-    // docs/design/proposals/texture_resampling.md R0): material slot i's base color is image i,
+    // docs/design/data_model.md#texture-numbering): material slot i's base color is image i,
     // and the images past the slots are the materials' other maps (normal, occlusion...).
     // meshImageCount counts the images -- what a texture picker, the UV view or Save Texture
     // offers; meshMaterialSlotCount the slots -- what a face's texture index names, and so what
@@ -746,8 +746,10 @@ private:
     // during undo/redo, so every distinct geometry snapshot always gets a unique
     // (meshId, geometryRevision) key — preventing cross-branch cache collisions.
     // Material and selection revisions draw from it too, so a revision a layer was saved
-    // at is never reached again by a different state after an undo.
-    std::uint64_t m_nextGeometryRevision = 1;
+    // at is never reached again by a different state after an undo. One counter for the whole
+    // process: a cache that outlives a document (ViewpointOccluder's) would otherwise take a
+    // new document's mesh, allocated where an old one was and at the same count, for it.
+    static inline std::atomic<std::uint64_t> m_nextGeometryRevision = 1;
     // What the files hold, as of the last load or save (meshStoredState). Never restored by
     // undo. A layer's file and the revisions it was read or written at, by meshId; and, by
     // QImage::cacheKey, the file holding exactly that texture image -- the mesh file itself

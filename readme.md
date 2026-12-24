@@ -6,8 +6,9 @@ MeshLab is a single-document, multi-view Qt 6 application built on QRhi (Metal, 
 Direct3D 12), vcglib, and a plugin architecture for I/O and filters, with optional
 embedded Python bindings through nanobind.
 
-**Status:** in active development, before the first tagged release. The user interface and
-the Python API are still moving. Signed macOS and portable Windows builds are produced by
+**Status:** in active development; releases are tagged `YYYY.MM` (see
+[Branches and Releases](docs/design/release_process.md)). The user interface and the Python
+API are still moving. Signed macOS and portable Windows builds are produced by
 CI — see [GitHub Actions: macOS DMG](#github-actions-macos-dmg) below.
 
 ## Documentation Index
@@ -28,7 +29,7 @@ CI — see [GitHub Actions: macOS DMG](#github-actions-macos-dmg) below.
   - Proposals: [LLM Integration](docs/design/proposals/llm_integration.md) ·
     [Usage Statistics](docs/design/proposals/usage_statistics.md) ·
     [Gaussian Splatting](docs/design/proposals/gaussian_splatting.md) ·
-    [Edge Support](docs/design/proposals/edge_support.md)
+    [Edge Support](docs/design/history/edge_support.md)
   - History: [Filter Classification](docs/design/history/filter_classification.md) ·
     [Filter Names](docs/design/history/filter_names.md) ·
     [Pass 2 Identifier Map](docs/design/history/pass2_identifier_map.md) ·
@@ -145,11 +146,17 @@ git clone https://github.com/microsoft/vcpkg ./vcpkg
 ./vcpkg/bootstrap-vcpkg.sh
 ```
 
-If your vcpkg is elsewhere, set:
+The `default` preset finds vcpkg only through `VCPKG_ROOT`, so set it even for the clone
+above:
 
 ```bash
-export VCPKG_ROOT="/absolute/path/to/vcpkg"
+export VCPKG_ROOT="$PWD/vcpkg"
 ```
+
+If you already have a vcpkg checkout, skip the clone and point `VCPKG_ROOT` at that one. The
+first build on a machine can take hours because vcpkg compiles every dependency, but later ones,
+in other source folders too, reuse the packages from its per-user binary cache until the
+compiler, vcpkg or the package versions change.
 
 ### Build from terminal
 
@@ -170,7 +177,27 @@ untracked `CMakeUserPresets.json`.
 
 ### Build from VS Code (CMake Tools)
 
-1. `CMake: Select Configure Preset` -> choose `default`, then set the build type.
+VS Code started from the Dock or the Start menu may not see the shell's `VCPKG_ROOT`, and its
+`cmake.environment` setting does not reach the presets. Set the variable in a preset of your own,
+in a `CMakeUserPresets.json` beside `CMakePresets.json`. That file is not tracked, so every new
+clone needs its own:
+
+```json
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "release",
+      "inherits": "default",
+      "environment": { "VCPKG_ROOT": "${sourceDir}/vcpkg" },
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [ { "name": "release", "configurePreset": "release" } ]
+}
+```
+
+1. `CMake: Select Configure Preset` -> choose `release`.
 2. `CMake: Configure`
 3. `CMake: Build`
 4. Launch with the CMake Tools run/debug actions.
@@ -187,7 +214,7 @@ cmake --preset local-no-vcpkg -DCMAKE_BUILD_TYPE=Release
 cmake --build --preset local-no-vcpkg
 ```
 
-The local minimal preset disables dependency-heavy plugins (`io_gltf`, `io_e57`, `io_obj_rapidobj`). Because the embedded Python console is enabled by default, this path still needs local Python development files and nanobind. If you want a lean viewer-only build without those, configure with `-DMESHLAB2_PYTHON_CONSOLE=OFF`.
+The local minimal preset disables dependency-heavy plugins (`io_gltf`, `io_e57`, `io_las`, `io_obj_rapidobj`). Because the embedded Python console is enabled by default, this path still needs local Python development files and nanobind. If you want a lean viewer-only build without those, configure with `-DMESHLAB2_PYTHON_CONSOLE=OFF`.
 LaTeX rendering in filter help can likewise be disabled with
 `-DMESHLAB2_MATH_HELP=OFF`.
 

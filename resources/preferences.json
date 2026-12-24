@@ -46,7 +46,7 @@
     {
       "id": "view.nearClipRatio",
       "label": "Near clip ratio",
-      "help": "Near clipping plane, as a fraction of the distance from the camera to the point it orbits. It sets depth precision: raise it if surfaces flicker against each other, lower it if geometry close to the camera gets cut away. To cut into an object, use the clipping plane instead (Ctrl+wheel in a 3D view).",
+      "help": "Near clipping plane, as a fraction of the distance from the camera to the point it orbits. It sets depth precision: raise it if surfaces flicker against each other, lower it if geometry close to the camera gets cut away. To cut into an object, use the clipping plane instead (Ctrl+Shift+wheel in a 3D view).",
       "group": "view",
       "type": "double",
       "default": 0.1,
@@ -329,6 +329,17 @@
       "group": "render",
       "type": "double",
       "default": 4.0,
+      "min": 1.0,
+      "max": 32.0,
+      "decimals": 1
+    },
+    {
+      "id": "render.selectionPointSize",
+      "label": "Selected vertex size",
+      "help": "Size, in pixels, of the squares that mark selected vertices on a newly loaded layer. A layer's own setting, in View Settings, changes it for that layer afterwards.",
+      "group": "render",
+      "type": "double",
+      "default": 6.0,
       "min": 1.0,
       "max": 32.0,
       "decimals": 1

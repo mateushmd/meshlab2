@@ -1,5 +1,6 @@
 #include "meshingfilterplugin.h"
 
+#include "attributecarry.h"
 #include "document.h"
 #include "meshfilterpluginmanager.h"
 #include "meshscalars.h"
@@ -434,7 +435,7 @@ QString buildSectionCap(
     }
     const double offset = n * vcg::Point3d::Construct(contours[0][0]);
     std::vector<int> triangles;
-    if (!vcg::TessellatePlanarContours2(planar, triangles, true))
+    if (!vcg::TessellatePlanarContours2(planar, triangles))
         return QObject::tr("The planar section contours could not be triangulated.");
     std::vector<vcg::Point2d> points;
     for (const auto &c : planar) points.insert(points.end(), c.begin(), c.end());
@@ -466,6 +467,10 @@ QString buildSectionCap(
         face.V(1) = &cap.vert[size_t(b)];
         face.V(2) = &cap.vert[size_t(c)];
     }
+    // Contours meeting at one position (separate shells cut where they touch) are merged by
+    // the tessellator into the first point there; the others are left unreferenced.
+    vcg::tri::Clean<VCGMesh>::RemoveUnreferencedVertex(cap);
+    vcg::tri::Allocator<VCGMesh>::CompactVertexVector(cap);
     return {};
 }
 
@@ -2103,8 +2108,12 @@ MeshFilterRunResult MeshingFilterPlugin::runFilter(
             vcg::tri::Clean<PMesh>::RemoveUnreferencedVertex(baseIn);
             vcg::tri::Allocator<PMesh>::CompactEveryVector(baseIn);
             vcg::tri::CatmullClark<PMesh>::Refine(baseIn, refinedOut, it);
-            if (!vcg::tri::PolygonSupport<VCGMesh, PMesh>::ImportFromPolyMesh(mesh, refinedOut))
+            VCGMesh refined;
+            if (!vcg::tri::PolygonSupport<VCGMesh, PMesh>::ImportFromPolyMesh(refined, refinedOut))
                 return fail(QObject::tr("Catmull-Clark produced a polygon that cannot be triangulated."));
+            // The polygon mesh carries positions only: the attributes come back from the surface
+            // the subdivision replaces.
+            replaceCarryingAttributes(mesh, refined);
             vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
             vcg::tri::UpdateNormal<VCGMesh>::PerBitPolygonFaceNormalized(mesh);
             vcg::tri::UpdateNormal<VCGMesh>::PerVertexFromCurrentFaceNormal(mesh);
@@ -2122,8 +2131,12 @@ MeshFilterRunResult MeshingFilterPlugin::runFilter(
             vcg::tri::Allocator<PMesh>::CompactEveryVector(baseIn);
             const int it = std::max(1, params.getInt(QStringLiteral("Iterations")));
             vcg::tri::DooSabin<PMesh>::Refine(baseIn, refinedOut, it);
-            if (!vcg::tri::PolygonSupport<VCGMesh, PMesh>::ImportFromPolyMesh(mesh, refinedOut))
+            VCGMesh refined;
+            if (!vcg::tri::PolygonSupport<VCGMesh, PMesh>::ImportFromPolyMesh(refined, refinedOut))
                 return fail(QObject::tr("Doo-Sabin produced a polygon that cannot be triangulated."));
+            // The polygon mesh carries positions only: the attributes come back from the surface
+            // the subdivision replaces.
+            replaceCarryingAttributes(mesh, refined);
             vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
             vcg::tri::UpdateNormal<VCGMesh>::PerBitPolygonFaceNormalized(mesh);
             vcg::tri::UpdateNormal<VCGMesh>::PerVertexFromCurrentFaceNormal(mesh);
@@ -2147,16 +2160,27 @@ MeshFilterRunResult MeshingFilterPlugin::runFilter(
             // Whatever the pairing pass could not match is resolved by flipping; it is a
             // no-op when the pairing already covered every triangle.
             const bool pure = vcg::tri::BitQuadCreation<VCGMesh>::MakePureByFlip(mesh, 100);
+            // The flip pass pairs whatever it can reach, however distorted; the threshold
+            // is applied once at the end so that it also covers those pairs.
+            const double minQuality = params.getDouble(QStringLiteral("minQuadQuality"));
+            const int rejected = minQuality > 0.0
+                ? vcg::tri::BitQuadCreation<VCGMesh>::SplitLowQualityQuads(mesh, float(minQuality))
+                : 0;
             vcg::tri::UpdateNormal<VCGMesh>::PerBitQuadFaceNormalized(mesh);
             vcg::tri::UpdateNormal<VCGMesh>::PerVertexFromCurrentFaceNormal(mesh);
             vcg::tri::UpdateBounding<VCGMesh>::Box(mesh);
             markGeometry(ci, QObject::tr("Applied tri-to-quad pairing on '%1'").arg(entry.name));
+            QStringList messages;
             if (!pure) {
-                return success(true, { QObject::tr(
+                messages << QObject::tr(
                     "Some triangles could not be paired into quads; the result is quad "
-                    "dominant rather than pure quad.") });
+                    "dominant rather than pure quad.");
             }
-            return success(true);
+            if (rejected > 0) {
+                messages << QObject::tr("%n quad(s) below the minimum quality were left as "
+                                        "triangles.", nullptr, rejected);
+            }
+            return success(true, messages);
         }
 
         if (filterId == QString::fromLatin1(kIdQuadDominant)) {
@@ -2256,15 +2280,39 @@ MeshFilterRunResult MeshingFilterPlugin::runFilter(
             CoM com(surfEntry.mesh);
             com.par.cb = doc.progressCallback();
             com.Init();
+            const QString controlPoints = params.getEnum(QStringLiteral("controlPoints"));
+            // From the control_point scalar: 0 derived, 1 corner, 2 smooth. The control points
+            // become the selection, the corners also carry a vertex bit freed on every return.
+            struct CornerBit {
+                VCGMesh &mesh; int bit = 0;
+                ~CornerBit() { if (bit) { for (VCGVertex &v : mesh.vert) v.ClearUserBit(bit); VCGVertex::DeleteBitFlag(bit); } }
+            } corners{ mesh };
+            MeshScalars::VertexField field;
+            if (controlPoints == QStringLiteral("scalar")) {
+                field = MeshScalars::vertexField(
+                    mesh, entry.currentScalarNames[size_t(MeshScalars::Element::Vertex)], QStringLiteral("control_point"));
+                if (!field.present)
+                    return fail(QObject::tr("The polyline has no vertex scalar named control_point "
+                                            "(0 for derived vertices, 1 for corners, 2 for smooth control points)."));
+                corners.bit = VCGVertex::NewBitFlag();
+                for (VCGVertex &v : mesh.vert) {
+                    if (v.IsD()) continue;
+                    const float c = field(v);
+                    if (c > 0.5f) v.SetS(); else v.ClearS();
+                    if (c > 0.5f && c < 1.5f) v.SetUserBit(corners.bit); else v.ClearUserBit(corners.bit);
+                }
+            }
             const int before = mesh.VN();
             mapAll(toSurface);
-            const QString controlPoints = params.getEnum(QStringLiteral("controlPoints"));
             if (controlPoints == QStringLiteral("none"))
                 vcg::tri::UpdateSelection<VCGMesh>::VertexClear(mesh);  // then "selected" fixes nothing
             com.SetControlPoints(mesh, controlPoints == QStringLiteral("ends_and_nodes") ? CoM::EndsAndNodes : CoM::Selected);
-            com.SmoothProject(mesh, params.getInt(QStringLiteral("iterations")),
-                              float(params.getDouble(QStringLiteral("smoothWeight"))),
-                              float(params.getDouble(QStringLiteral("projectWeight"))));
+            if (params.getEnum(QStringLiteral("curve")) == QStringLiteral("smooth"))
+                com.SmoothProjectBending(mesh, params.getInt(QStringLiteral("iterations")), corners.bit);
+            else
+                com.SmoothProject(mesh, params.getInt(QStringLiteral("iterations")),
+                                  float(params.getDouble(QStringLiteral("smoothWeight"))),
+                                  float(params.getDouble(QStringLiteral("projectWeight"))));
             com.RefineCurveByBaseMesh(mesh);  // straight in every face: control points and edge crossings only
             // Without control points an open polyline shortens from its ends, and a loop that
             // can contract does, until nothing is left of it.
@@ -2272,6 +2320,19 @@ MeshFilterRunResult MeshingFilterPlugin::runFilter(
             for (const VCGEdge &e : mesh.edge) if (!e.IsD()) length += vcg::edge::Length(e);
             if (!(length > surfEntry.mesh.bbox.Diag() * 1e-6f))
                 return fail(QObject::tr("The polyline contracted to a point: fix some of its vertices, or use fewer iterations."));
+            if (corners.bit) {
+                // Written back from the result rather than carried along: the final trace
+                // rebuilds the polyline, which drops named attributes and copies Q() onto the
+                // crossings. The control points are still the selected vertices.
+                std::vector<float> kinds(mesh.vert.size(), 0.0f);
+                for (size_t i = 0; i < mesh.vert.size(); ++i)
+                    if (!mesh.vert[i].IsD() && mesh.vert[i].IsS())
+                        kinds[i] = mesh.vert[i].IsUserBit(corners.bit) ? 1.0f : 2.0f;
+                if (field.current)
+                    MeshScalars::setCurrentValues(mesh, MeshScalars::Element::Vertex, kinds);
+                else
+                    MeshScalars::store(mesh, MeshScalars::Element::Vertex, "control_point", kinds);
+            }
             mapAll(back);  // on failure the rollback restores the layer, frame included
             vcg::tri::UpdateBounding<VCGMesh>::Box(mesh);
             markGeometry(ci, QObject::tr("Smoothed '%1' on '%2'").arg(entry.name, surfEntry.name));

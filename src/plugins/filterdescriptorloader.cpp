@@ -356,6 +356,8 @@ MeshFilterDescriptor parseFilter(const QJsonObject &obj)
     const QJsonArray mods = obj.value(QStringLiteral("outputModifies")).toArray();
     for (const QJsonValue &m : mods)
         d.outputModifies << m.toString();
+    for (const QJsonValue &m : obj.value(QStringLiteral("outputDrops")).toArray())
+        d.outputDrops << m.toString();
 
     // Kept as written; the descriptor tests check the keys, the rules and the option tables.
     const QJsonObject scalarOutputs = obj.value(QStringLiteral("scalarOutputs")).toObject();
@@ -730,6 +732,7 @@ void FilterDescriptorLoader::resolveSymbolicBounds(
     bool hasSelectedFaces = false;
     bool hasSelectedVerts = false;
     bool hasSelectedEdges = false;
+    bool hasPolylineEdges = false;
     int faceCount = 0;
     int selFaces = 0;
 
@@ -746,7 +749,10 @@ void FilterDescriptorLoader::resolveSymbolicBounds(
             : 0;
         hasSelectedFaces = (selFaces > 0);
         hasSelectedVerts = (selVerts > 0);
-        hasSelectedEdges = needSelectedEdges && vcg::tri::UpdateSelection<VCGMesh>::EdgeCount(mesh) > 0;
+        hasSelectedEdges = needSelectedEdges
+            && (vcg::tri::UpdateSelection<VCGMesh>::EdgeCount(mesh) > 0
+                || vcg::tri::UpdateSelection<VCGMesh>::FaceEdgeCount(mesh) > 0);
+        hasPolylineEdges = mesh.EN() > 0;
         const int ioMask = doc.mesh(ci).ioMask;
         if (needVertexQuality && (ioMask & vcg::tri::io::Mask::IOM_VERTQUALITY)
             && mesh.VN() > 0) {
@@ -777,6 +783,8 @@ void FilterDescriptorLoader::resolveSymbolicBounds(
         for (MeshFilterParameterDescriptor &p : fd.parameters) {
             if (p.defaultValue.toString() == QLatin1String("@documentUnit"))
                 p.defaultValue = LengthUnits::scriptId(doc.unit());
+            if (p.defaultValue.toString() == QLatin1String("@hasPolylineEdges"))
+                p.defaultValue = hasPolylineEdges;
             p.defaultValue = resolveToken(p.defaultValue, bboxDiag, pointSpacing,
                 qualityVMin, qualityVMax, qualityFMin, qualityFMax,
                 hasSelectedFaces, hasSelectedVerts, hasSelectedEdges, faceCount, selFaces, hardwareThreads,

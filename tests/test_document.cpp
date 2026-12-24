@@ -44,6 +44,9 @@
 #include <E57SimpleReader.h>
 #include <E57SimpleWriter.h>
 #endif
+#if __has_include(<lib3mf_implicit.hpp>)
+#include <lib3mf_implicit.hpp>
+#endif
 
 namespace {
 
@@ -97,8 +100,11 @@ private slots:
     void loadMeshAddsLayerAndEmitsSignal();
     void loadComputesFaceNormalsAndKeepsImportedVertexNormals();
     void planarPolygonTessellationHandlesConcavity();
-    void planarContoursTessellateToConstrainedDelaunayOnRequest();
+    void planarContoursTessellateToConstrainedDelaunay();
+    void inCircleIsExactNearCocircularPoints();
+    void planarContoursAcceptTouchingInput();
     void planarRefinementReachesTheMinimumAngle();
+    void planarRefinementHandlesThinRegions();
     void loadConcavePolygonFormatsPreserveFauxEdges();
     void loadObjWithMissingMaterialLibrary();
     void factoryDefaultObjImporterIsVcglib();
@@ -154,6 +160,9 @@ private slots:
     void processMemoryInfoReportsCurrentProcess();
     void openDialogFilterContainsKnownFormats();
     void saveAndLoad3MFRoundTrip();
+    void threeMFVertexColorsRoundTrip();
+    void threeMFCornerColorsThatDisagreeBecomeFaceColors();
+    void threeMFScenesRoundTripVisibleLayers();
     void textFormatsIgnoreTheNumericLocale();
     void trueFormRoundTripsObjAndStl();
     void stlOpensWithDuplicateVerticesMerged();
@@ -1274,7 +1283,12 @@ void DocumentTests::planarPolygonTessellationHandlesConcavity()
         { { 0, 100, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 1, 0, 0 } },
         { { 0, 0, 0 }, { 3, 0, 0 }, { 3, 3, 0 }, { 2, 3, 0 },
           { 2, 1, 0 }, { 1, 1, 0 }, { 1, 3, 0 }, { 0, 3, 0 } },
-        { { 0, 1, 0 }, { 2, 1, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 } }
+        { { 0, 1, 0 }, { 2, 1, 0 }, { 2, 0, 0 }, { 1, 0, 0 }, { 0, 0, 0 } },
+        // Clockwise, as a quad (the direct path) and as an octagon (the general one): the
+        // triangles keep the winding.
+        { { 1, 0, 0 }, { 0, 1, 0 }, { -1, 0, 0 }, { 0, 100, 0 } },
+        { { 0, 3, 0 }, { 1, 3, 0 }, { 1, 1, 0 }, { 2, 1, 0 },
+          { 2, 3, 0 }, { 3, 3, 0 }, { 3, 0, 0 }, { 0, 0, 0 } }
     };
 
     for (const auto &polygon : polygons) {
@@ -1323,6 +1337,42 @@ void DocumentTests::planarPolygonTessellationHandlesConcavity()
     QVERIFY(vcg::TessellatePlanarPolygon3(nonPlanarQuad, projectedTriangles, &usedFallback));
     QVERIFY(!usedFallback);
     QCOMPARE(projectedTriangles.size(), size_t(6));
+
+    // The Delaunay diagonal: the short one of this flat rhombus, for a quad and for the same
+    // shape with a collinear fifth point, which takes the general path.
+    for (const std::vector<vcg::Point2d> &rhombus : {
+             std::vector<vcg::Point2d>{ { 0, 0 }, { 4, -1 }, { 8, 0 }, { 4, 1 } },
+             std::vector<vcg::Point2d>{ { 0, 0 }, { 4, -1 }, { 8, 0 }, { 4, 1 }, { 2, 0.5 } } }) {
+        std::vector<int> tris;
+        QVERIFY(vcg::TessellatePlanarPolygon2(rhombus, tris));
+        bool shortDiagonal = false;
+        for (size_t i = 0; i < tris.size(); ++i)
+            shortDiagonal = shortDiagonal || (tris[i] == 1 && tris[i - i % 3 + (i % 3 + 1) % 3] == 3)
+                || (tris[i] == 3 && tris[i - i % 3 + (i % 3 + 1) % 3] == 1);
+        QVERIFY(shortDiagonal);
+    }
+
+    // A polygon passing twice through one point, and one with a vertex on another of its
+    // edges, are not simple: their triangulation could not use every corner as a vertex of
+    // its own, so they are refused and the 3D entry point falls back to a fan. The third
+    // crosses itself through the vertex (-1, -3), which lies on two of its other edges: its
+    // triangulation happens to have n-2 triangles on all n corners, and it was once accepted
+    // with the wrong region on that count alone.
+    for (const std::vector<vcg::Point3d> &touching : {
+             std::vector<vcg::Point3d>{ { 0, 0, 0 }, { 2, 0, 0 }, { 1, 1, 0 }, { 2, 2, 0 }, { 0, 2, 0 }, { 1, 1, 0 } },
+             std::vector<vcg::Point3d>{ { 0, 0, 0 }, { 4, 0, 0 }, { 4, 4, 0 }, { 2, 0, 0 }, { 0, 4, 0 } },
+             std::vector<vcg::Point3d>{ { -3, -4, 0 }, { -2, -5, 0 }, { 0, -1, 0 }, { 1, 0, 0 }, { -1, -3, 0 }, { -3, 5, 0 }, { 3, -1, 0 } } }) {
+        std::vector<vcg::Point2d> flat;
+        for (const vcg::Point3d &q : touching) flat.push_back({ q.X(), q.Y() });
+        std::vector<int> tris = { 17 };
+        QVERIFY(!vcg::TessellatePlanarPolygon2(flat, tris));
+        QCOMPARE(tris, std::vector<int>({ 17 }));
+        tris.clear();
+        usedFallback = false;
+        QVERIFY(vcg::TessellatePlanarPolygon3(touching, tris, &usedFallback));
+        QVERIFY(usedFallback);
+        QCOMPARE(tris.size(), 3 * (touching.size() - 2));
+    }
 
     const std::vector<vcg::Point3d> selfIntersecting = {
         { 0, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 1, 0, 0 }
@@ -1377,21 +1427,14 @@ void DocumentTests::planarPolygonTessellationHandlesConcavity()
     contourTriangles.clear();
     QVERIFY(vcg::TessellatePlanarContours3(verticalContours, contourTriangles));
     QCOMPARE(contourTriangles.size(), size_t(36));
-
-    const std::vector<std::vector<vcg::Point2d>> touchingContours = {
-        { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } },
-        { { 0, 1 }, { 2, 1 }, { 2, 2 }, { 0, 2 } }
-    };
-    contourTriangles = { 17 };
-    QVERIFY(!vcg::TessellatePlanarContours2(touchingContours, contourTriangles));
-    QCOMPARE(contourTriangles, std::vector<int>({ 17 }));
 }
 
-// With delaunay = true the contour tessellators flip the ear-clipped triangulation to the
-// constrained Delaunay one: every interior edge has opposite angles summing to at most pi.
-// On a tilted plane the angles are the plane's, not those of the axis projection used to
-// triangulate. An ellipse is used rather than a circle, whose points are all cocircular.
-void DocumentTests::planarContoursTessellateToConstrainedDelaunayOnRequest()
+// The contour tessellators return the constrained Delaunay triangulation: every interior
+// edge has opposite angles summing to at most pi. On a tilted plane the angles are the
+// plane's, not those of the axis projection used to triangulate. An ellipse is used rather
+// than a circle, whose points are all cocircular, and its 48 points along a long contour
+// are where plain ear clipping leaves fans of slivers.
+void DocumentTests::planarContoursTessellateToConstrainedDelaunay()
 {
     std::vector<std::vector<vcg::Point3d>> contours3(2);
     for (int i = 0; i < 48; ++i) {
@@ -1420,11 +1463,9 @@ void DocumentTests::planarContoursTessellateToConstrainedDelaunayOnRequest()
         contours2.emplace_back();
         for (const vcg::Point3d &p : contour) { flat.push_back(p); contours2.back().push_back({ p.X(), p.Y() }); }
     }
-    std::vector<int> earClipped, delaunay;
-    QVERIFY(vcg::TessellatePlanarContours2(contours2, earClipped));
-    QVERIFY(vcg::TessellatePlanarContours2(contours2, delaunay, true));
-    QCOMPARE(delaunay.size(), earClipped.size());
-    QVERIFY(worstExcess(earClipped, flat) > 0.1);   // the ear clipper alone is not Delaunay here
+    std::vector<int> delaunay;
+    QVERIFY(vcg::TessellatePlanarContours2(contours2, delaunay));
+    QCOMPARE(delaunay.size(), size_t(3 * (48 + 4)));   // n + 2h - 2 triangles: 52 points, one hole
     QVERIFY2(worstExcess(delaunay, flat) < 1e-9, qPrintable(QString::number(worstExcess(delaunay, flat))));
 
     // Tilted by 44 degrees about the y axis, just short of where the projection would switch
@@ -1435,8 +1476,111 @@ void DocumentTests::planarContoursTessellateToConstrainedDelaunayOnRequest()
     for (auto &contour : tilted)
         for (vcg::Point3d &p : contour) { p = { p.X() * c, p.Y(), p.X() * sn }; tiltedFlat.push_back(p); }
     std::vector<int> tiltedTris;
-    QVERIFY(vcg::TessellatePlanarContours3(tilted, tiltedTris, true));
+    QVERIFY(vcg::TessellatePlanarContours3(tilted, tiltedTris));
     QVERIFY2(worstExcess(tiltedTris, tiltedFlat) < 1e-9, qPrintable(QString::number(worstExcess(tiltedTris, tiltedFlat))));
+}
+
+// Touching contours are triangulated as the even-odd region they bound: repeated points are
+// merged, a vertex on a segment splits it, a segment given twice bounds nothing, and contours
+// may share a vertex. Segments crossing away from a vertex are still refused.
+void DocumentTests::planarContoursAcceptTouchingInput()
+{
+    using Contours = std::vector<std::vector<vcg::Point2d>>;
+    // Twice the area covered, or -1 if a triangle is not counterclockwise.
+    const auto doubleArea = [](const Contours &contours, const std::vector<int> &tris) {
+        std::vector<vcg::Point2d> flat;
+        for (const auto &c : contours) flat.insert(flat.end(), c.begin(), c.end());
+        double area = 0;
+        for (size_t i = 0; i < tris.size(); i += 3) {
+            const vcg::Point2d &a = flat[size_t(tris[i])], &b = flat[size_t(tris[i + 1])], &c = flat[size_t(tris[i + 2])];
+            const double t = (b - a) ^ (c - a);
+            if (!(t > 0)) return -1.0;
+            area += t;
+        }
+        return area;
+    };
+    struct Case { const char *name; Contours contours; double doubleArea; size_t triangles; };
+    const std::vector<Case> accepted = {
+        // A notch: the second contour's left side lies on the first one's, so it cancels.
+        { "notch", { { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } }, { { 0, 1 }, { 2, 1 }, { 2, 2 }, { 0, 2 } } }, 28, 6 },
+        { "repeated point", { { { 0, 0 }, { 4, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } } }, 32, 2 },
+        // Two squares sharing a side: their union, the shared side no boundary.
+        { "shared side", { { { 0, 0 }, { 2, 0 }, { 2, 2 }, { 0, 2 } }, { { 2, 0 }, { 4, 0 }, { 4, 2 }, { 2, 2 } } }, 16, 4 },
+        { "shared vertex", { { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } }, { { 1, 1 }, { 2, 1 }, { 2, 2 }, { 1, 2 } } }, 4, 4 },
+        // A triangular hole whose apex lies on the outer boundary.
+        { "hole touching the boundary", { { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 0, 4 } }, { { 2, 0 }, { 3, 1 }, { 1, 1 } } }, 30, 6 },
+        // A zero-width spike into a square: its two sides cancel.
+        { "spike", { { { 0, 0 }, { 4, 0 }, { 4, 4 }, { 2, 4 }, { 2, 2 }, { 2, 4 }, { 0, 4 } } }, 32, 5 },
+    };
+    for (const Case &c : accepted) {
+        std::vector<int> tris;
+        QVERIFY2(vcg::TessellatePlanarContours2(c.contours, tris), c.name);
+        QVERIFY2(std::abs(doubleArea(c.contours, tris) - c.doubleArea) < 1e-12, c.name);
+        QVERIFY2(tris.size() == 3 * c.triangles, qPrintable(QString("%1: %2 triangles").arg(c.name).arg(tris.size() / 3)));
+    }
+    // The repeated point is referred to by its first index only.
+    std::vector<int> tris;
+    QVERIFY(vcg::TessellatePlanarContours2(accepted[1].contours, tris));
+    QVERIFY(std::find(tris.begin(), tris.end(), 2) == tris.end());
+
+    const std::vector<Contours> refused = {
+        { { { 0, 0 }, { 2, 2 }, { 2, 0 }, { 0, 2 } } },                                     // a bowtie
+        { { { 0, 0 }, { 2, 0 }, { 2, 2 }, { 0, 2 } }, { { 1, 1 }, { 3, 1 }, { 3, 3 }, { 1, 3 } } },   // overlapping squares
+        { { { 0, -2 }, { 0, -2 }, { 0, -2 }, { 0, -2 } } },   // one point: no region (this once hung)
+    };
+    for (const Contours &c : refused) {
+        tris = { 17 };
+        QVERIFY(!vcg::TessellatePlanarContours2(c, tris));
+        QCOMPARE(tris, std::vector<int>({ 17 }));
+    }
+
+    // Flips at a vertex where the region touches itself, which has two fans of triangles that
+    // do not reach each other: two thin quads meeting at vertex 0, each split along its long
+    // diagonal from 0. Both diagonals must flip to the short ones, also the one in the fan the
+    // flip structure does not start from (once found only by a hash map of the edges).
+    const std::vector<vcg::Point2d> p = { { 0, 0 }, { 1, -0.3 }, { 2, 0 }, { 1, 0.3 }, { -1, 0.3 }, { -2, 0 }, { -1, -0.3 } };
+    std::vector<int> fans = { 0, 1, 2, 0, 2, 3, 0, 4, 5, 0, 5, 6 };
+    vcg::FlipToConstrainedDelaunay(fans, {},
+        [&p](int a, int b, int c) { return vcg::planar_polygon_detail::Orient2D(p[size_t(a)], p[size_t(b)], p[size_t(c)]); },
+        [&p](int a, int b) { return (p[size_t(a)] - p[size_t(b)]).SquaredNorm(); });
+    const auto hasEdge = [&fans](int a, int b) {
+        for (size_t i = 0; i < fans.size(); ++i) {
+            const int n = fans[i - i % 3 + (i % 3 + 1) % 3];
+            if ((fans[i] == a && n == b) || (fans[i] == b && n == a)) return true;
+        }
+        return false;
+    };
+    QVERIFY(hasEdge(1, 3));
+    QVERIFY(hasEdge(4, 6));
+    QVERIFY(!hasEdge(0, 2));
+    QVERIFY(!hasEdge(0, 5));
+}
+
+// The incircle predicate decides exactly where a floating-point determinant cannot: four
+// cocircular points far from the origin (integers, so exactly representable), a fourth point
+// one unit in the last place inside or outside, and the same with the points permuted, whose
+// answers must agree with each other.
+void DocumentTests::inCircleIsExactNearCocircularPoints()
+{
+    using vcg::planar_polygon_detail::InCircle2D;
+    const auto sign = [](long double v) { return (v > 0) - (v < 0); };
+    for (const double offset : { 0.0, 1e6, 1e12, 4503599627370496.0 / 4 }) {   // up to 2^50
+        const vcg::Point2d o(offset, -offset);
+        // On the circle of radius 5 about o: (5,0) (0,5) (-5,0) (3,4) (4,-3), all exact.
+        const vcg::Point2d a = o + vcg::Point2d(5, 0), b = o + vcg::Point2d(0, 5), c = o + vcg::Point2d(-5, 0);
+        const vcg::Point2d on1 = o + vcg::Point2d(3, 4), on2 = o + vcg::Point2d(4, -3);
+        QCOMPARE(sign(InCircle2D(a, b, c, on1)), 0);
+        QCOMPARE(sign(InCircle2D(a, b, c, on2)), 0);
+        QCOMPARE(sign(InCircle2D(b, c, on2, a)), 0);
+        // (0,-5) nudged by one ulp of its y coordinate, inward and outward.
+        const double y = o.Y() - 5;
+        const vcg::Point2d inside(o.X(), std::nextafter(y, o.Y())), outside(o.X(), std::nextafter(y, -1e300));
+        QCOMPARE(sign(InCircle2D(a, b, c, inside)), 1);
+        QCOMPARE(sign(InCircle2D(a, b, c, outside)), -1);
+        QCOMPARE(sign(InCircle2D(b, c, a, inside)), 1);     // a rotation keeps the sign
+        QCOMPARE(sign(InCircle2D(b, a, c, inside)), -1);    // clockwise reverses it
+        QCOMPARE(sign(InCircle2D(a, b, inside, c)), -1);    // c is outside the circle through a, b, inside
+    }
 }
 
 // Delaunay refinement of a cap-like region: a fine, slightly noisy outline with two holes
@@ -1479,7 +1623,7 @@ void DocumentTests::planarRefinementReachesTheMinimumAngle()
     };
     for (bool split : { true, false }) {
         std::vector<int> tris;
-        QVERIFY(vcg::TessellatePlanarContours2(contours, tris, true));
+        QVERIFY(vcg::TessellatePlanarContours2(contours, tris));
         std::vector<vcg::Point2d> points;
         for (const auto &c : contours) points.insert(points.end(), c.begin(), c.end());
         const std::vector<vcg::Point2d> input = points;
@@ -1528,6 +1672,50 @@ void DocumentTests::planarRefinementReachesTheMinimumAngle()
             QVERIFY(boundaryEdges(tris) == boundaryBefore);
             QVERIFY2(bad < badBefore / 10 && worst > worstBefore, qPrintable(QStringLiteral("%1 -> %2 bad, %3 -> %4 deg").arg(badBefore).arg(bad).arg(worstBefore).arg(worst)));
         }
+    }
+}
+
+// A thin rectangle, 1:10^5 with a hundred points on each long side, away from the origin. The
+// constrained Delaunay flips must reach the true CDT (comparing the smallest angles left
+// triangles spanning the whole strip, whose angles differ by less than any tolerance), and
+// refinement allowed to split the boundary must then reach the minimum angle with points
+// spaced like the width, never halving one edge into duplicate points or degenerate
+// triangles, as it did once with off-centers falling outside the strip.
+void DocumentTests::planarRefinementHandlesThinRegions()
+{
+    const double length = 1e5, offset = 1e3;
+    std::vector<std::vector<vcg::Point2d>> contours(1);
+    for (int i = 0; i <= 100; ++i) contours[0].push_back({ offset + length * i / 100, offset });
+    for (int i = 100; i >= 0; --i) contours[0].push_back({ offset + length * i / 100, offset + 1 });
+    std::vector<int> tris;
+    QVERIFY(vcg::TessellatePlanarContours2(contours, tris));
+    std::vector<vcg::Point2d> points = contours[0];
+    const auto len2 = [&](int a, int b) { return (points[size_t(a)] - points[size_t(b)]).SquaredNorm(); };
+    const auto cosAt = [&](int c, int a, int b) { return (len2(c, a) + len2(c, b) - len2(a, b)) / (2 * std::sqrt(len2(c, a) * len2(c, b))); };
+    std::map<std::pair<int, int>, int> apex;   // directed edge -> opposite vertex
+    for (size_t t = 0; t < tris.size(); t += 3)
+        for (int k = 0; k < 3; ++k) apex[{ tris[t + k], tris[t + (k + 1) % 3] }] = tris[t + (k + 2) % 3];
+    for (const auto &[e, c] : apex) {   // locally Delaunay: the angles facing an edge add up to at most pi
+        const auto twin = apex.find({ e.second, e.first });
+        if (twin != apex.end())
+            QVERIFY2(cosAt(c, e.first, e.second) + cosAt(twin->second, e.second, e.first) > -1e-9,
+                     qPrintable(QStringLiteral("edge %1-%2").arg(e.first).arg(e.second)));
+    }
+
+    vcg::PlanarRefinement opt;
+    opt.minAngle = 20;
+    opt.splitBoundary = true;
+    std::vector<vcg::SteinerPoint> added;
+    const int n = vcg::RefinePlanarTriangulation2(points, tris, opt, added);
+    QVERIFY2(n > length && n < 2 * length, qPrintable(QString::number(n)));   // about one point per unit of length
+    std::set<std::pair<double, double>> distinct;
+    for (const vcg::Point2d &p : points) distinct.insert({ p.X(), p.Y() });
+    QCOMPARE(distinct.size(), points.size());
+    for (size_t t = 0; t < tris.size(); t += 3) {
+        const int a = tris[t], b = tris[t + 1], c = tris[t + 2];
+        QVERIFY(vcg::planar_polygon_detail::Orient2D(points[size_t(a)], points[size_t(b)], points[size_t(c)]) > 0);
+        const double worst = std::max({ cosAt(a, b, c), cosAt(b, c, a), cosAt(c, a, b) });
+        QVERIFY2(worst <= std::cos(20 * M_PI / 180) + 1e-9, qPrintable(QString::number(std::acos(worst) * 180 / M_PI)));
     }
 }
 
@@ -2185,8 +2373,8 @@ void DocumentTests::theDocumentFolderComesFromTheFirstFileThenTheProject()
 
     QCOMPARE(doc.displayPath(root.filePath(QStringLiteral("a/sub/x.png"))), QDir::toNativeSeparators(QStringLiteral("sub/x.png")));
     QCOMPARE(doc.displayPath(b), QDir::toNativeSeparators(QStringLiteral("../b/second.ply")));
-    const QString far = QDir::rootPath() + QStringLiteral("far/away.ply");
-    QCOMPARE(doc.displayPath(far), QDir::toNativeSeparators(far));
+    const QString farPath = QDir::rootPath() + QStringLiteral("far/away.ply");
+    QCOMPARE(doc.displayPath(farPath), QDir::toNativeSeparators(farPath));
 
     QString error;
     QVERIFY2(doc.saveMeshLabProject(root.filePath(QStringLiteral("c/p.mlp")), { false, true, true }, &error),
@@ -3995,6 +4183,182 @@ void DocumentTests::saveAndLoad3MFRoundTrip()
     QCOMPARE(result.face[1].cC(), vcg::Color4b(0, 0, 255, 128));
 }
 
+// 3MF colors the corners of a triangle, so vertex colors are written as every corner taking its
+// vertex's color, and read back exactly: the writer used to write face colors only, and a layer
+// colored per vertex came back white.
+void DocumentTests::threeMFVertexColorsRoundTrip()
+{
+    VCGMesh mesh;
+    for (const auto &p : { VCGMesh::CoordType(0, 0, 0), VCGMesh::CoordType(1, 0, 0), VCGMesh::CoordType(0, 1, 0),
+                           VCGMesh::CoordType(1, 1, 0) })
+        vcg::tri::Allocator<VCGMesh>::AddVertex(mesh, p);
+    vcg::tri::Allocator<VCGMesh>::AddFace(mesh, size_t(0), size_t(1), size_t(2));
+    vcg::tri::Allocator<VCGMesh>::AddFace(mesh, size_t(1), size_t(3), size_t(2));
+    const vcg::Color4b colors[] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 128 }, { 10, 20, 30, 255 } };
+    for (int i = 0; i < 4; ++i)
+        mesh.vert[size_t(i)].C() = colors[i];
+
+    using M = vcg::tri::io::Mask;
+    Document source;
+    const int index = source.addMesh(mesh, QStringLiteral("colored"), M::IOM_VERTCOLOR);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("colored.3mf"));
+    QCOMPARE(source.saveMesh(index, path), 0);
+
+    Document loaded;
+    QCOMPARE(loaded.loadMesh(path), 0);
+    const Document::MeshEntry &entry = loaded.mesh(0);
+    QVERIFY(entry.ioMask & M::IOM_VERTCOLOR);
+    QVERIFY(!(entry.ioMask & M::IOM_FACECOLOR));
+    QCOMPARE(entry.mesh.VN(), 4);
+    for (int i = 0; i < 4; ++i)
+        QCOMPARE(entry.mesh.vert[size_t(i)].cC(), colors[i]);
+}
+
+// When a vertex has one color on one triangle and another on the next, no layer can hold that:
+// the triangles keep the average of their corners as face colors, rather than the first corner
+// as they used to, and the vertices are not colored.
+void DocumentTests::threeMFCornerColorsThatDisagreeBecomeFaceColors()
+{
+#if !__has_include(<lib3mf_implicit.hpp>)
+    QSKIP("This build has no lib3mf.");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("corners.3mf"));
+    {
+        const auto wrapper = Lib3MF::CWrapper::loadLibrary();
+        const auto model = wrapper->CreateModel();
+        const auto colors = model->AddColorGroup();
+        const Lib3MF_uint32 red = colors->AddColor({ 255, 0, 0, 255 });
+        const Lib3MF_uint32 green = colors->AddColor({ 0, 255, 0, 255 });
+        const Lib3MF_uint32 blue = colors->AddColor({ 0, 0, 255, 255 });
+        const auto object = model->AddMeshObject();
+        // Two triangles sharing the edge 1-2; vertex 1 is green on the first and red on the second.
+        const std::vector<Lib3MF::sPosition> vertices = { { { 0, 0, 0 } }, { { 1, 0, 0 } }, { { 0, 1, 0 } },
+                                                          { { 1, 1, 0 } } };
+        const std::vector<Lib3MF::sTriangle> triangles = { { { 0, 1, 2 } }, { { 1, 3, 2 } } };
+        object->SetGeometry(vertices, triangles);
+        const Lib3MF_uint32 group = colors->GetUniqueResourceID();
+        object->SetObjectLevelProperty(group, red);
+        const std::vector<Lib3MF::sTriangleProperties> properties = { { group, { red, green, blue } },
+                                                                      { group, { red, red, blue } } };
+        object->SetAllTriangleProperties(properties);
+        model->AddBuildItem(object.get(), wrapper->GetIdentityTransform());
+        model->QueryWriter("3mf")->WriteToFile(path.toStdString());
+    }
+
+    Document loaded;
+    QCOMPARE(loaded.loadMesh(path), 0);
+    const Document::MeshEntry &entry = loaded.mesh(0);
+    using M = vcg::tri::io::Mask;
+    QVERIFY(entry.ioMask & M::IOM_FACECOLOR);
+    QVERIFY(!(entry.ioMask & M::IOM_VERTCOLOR));
+    QCOMPARE(entry.mesh.face[0].cC(), vcg::Color4b(85, 85, 85, 255));
+    QCOMPARE(entry.mesh.face[1].cC(), vcg::Color4b(170, 0, 85, 255));
+#endif
+}
+
+// A 3MF file's build items are layers: Export Visible Layers writes one object and build item per
+// visible layer, named by it and placed by its matrix, and Import Layers reads them back as they
+// were -- the open used to merge every item, and the export refused the format. An image two
+// layers use is stored once. Opened, the file is still one layer with every item placed.
+void DocumentTests::threeMFScenesRoundTripVisibleLayers()
+{
+    const auto makeQuad = [](VCGMesh &quad, bool textured) {
+        for (const auto &p : { VCGMesh::CoordType(0, 0, 0), VCGMesh::CoordType(2, 0, 0), VCGMesh::CoordType(0, 3, 0),
+                               VCGMesh::CoordType(2, 3, 0) })
+            vcg::tri::Allocator<VCGMesh>::AddVertex(quad, p);
+        vcg::tri::Allocator<VCGMesh>::AddFace(quad, size_t(0), size_t(1), size_t(2));
+        vcg::tri::Allocator<VCGMesh>::AddFace(quad, size_t(1), size_t(3), size_t(2));
+        if (!textured)
+            return;
+        quad.face.EnableWedgeTexCoord();
+        for (VCGFace &f : quad.face)
+            for (int corner = 0; corner < 3; ++corner) {
+                f.WT(corner).U() = f.cP(corner).X() / 2.0f;
+                f.WT(corner).V() = f.cP(corner).Y() / 3.0f;
+                f.WT(corner).N() = 0;
+            }
+    };
+    VCGMesh quad, colored;
+    makeQuad(quad, true);
+    makeQuad(colored, false);
+    colored.face[0].C() = vcg::Color4b(255, 0, 0, 255);
+    colored.face[1].C() = vcg::Color4b(0, 0, 255, 255);
+    QImage checker(4, 4, QImage::Format_RGBA8888);
+    checker.fill(Qt::yellow);
+    checker.setPixelColor(0, 0, Qt::black);
+
+    using M = vcg::tri::io::Mask;
+    Document source;
+    source.addMesh(quad, QStringLiteral("Left"), M::IOM_WEDGTEXCOORD);
+    source.addMesh(quad, QStringLiteral("Right"), M::IOM_WEDGTEXCOORD);
+    source.addMesh(colored, QStringLiteral("Painted"), M::IOM_FACECOLOR);
+    source.addMesh(quad, QStringLiteral("Hidden"), M::IOM_VERTCOORD | M::IOM_FACEINDEX);
+    for (int i = 0; i < 2; ++i)
+        TextureAssociationUtils::resetTextureAssociations(source.mesh(i),
+            { TextureAssociationUtils::makeTextureAssetFromImage(checker, QStringLiteral("checker.png")) });
+    source.mesh(1).transform.translate(10, 0, 0);
+    source.mesh(2).transform.rotate(90, 0, 0, 1);
+    source.mesh(2).transform.translate(0, 0, 5);
+    source.setMeshVisible(3, false);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("scene.3mf"));
+    QVERIFY(source.savesScenes(path));
+    QString error;
+    QVERIFY2(source.exportVisibleLayers(path, &error) == 0, qPrintable(error));
+
+    Document imported;
+    QVERIFY2(imported.importLayers(path, &error) == 0, qPrintable(error));
+    QCOMPARE(imported.meshCount(), 3);
+    const QStringList names = { QStringLiteral("Left"), QStringLiteral("Right"), QStringLiteral("Painted") };
+    for (int i = 0; i < 3; ++i) {
+        QCOMPARE(imported.mesh(i).name, names[i]);
+        QVERIFY(qFuzzyCompare(imported.mesh(i).transform, source.mesh(i).transform));
+        QCOMPARE(imported.mesh(i).mesh.FN(), 2);
+        QVERIFY((imported.mesh(i).mesh.vert[3].cP() - VCGMesh::CoordType(2, 3, 0)).Norm() < 1e-6f);
+    }
+    for (int i = 0; i < 2; ++i) {
+        const Document::MeshEntry &entry = imported.mesh(i);
+        QVERIFY(entry.ioMask & M::IOM_WEDGTEXCOORD);
+        QCOMPARE(entry.mesh.face[1].cWT(1).U(), 1.0f);
+        QImage image;
+        QVERIFY2(TextureAssociationUtils::loadAssociatedTextureImage(entry, 0, image, error), qPrintable(error));
+        QCOMPARE(image.pixelColor(0, 0), QColor(Qt::black));
+        QCOMPARE(image.pixelColor(1, 1), QColor(Qt::yellow));
+    }
+    QVERIFY(imported.mesh(2).ioMask & M::IOM_FACECOLOR);
+    QCOMPARE(imported.mesh(2).mesh.face[1].cC(), vcg::Color4b(0, 0, 255, 255));
+    QVERIFY(imported.undo());
+    QCOMPARE(imported.meshCount(), 0);
+
+#if __has_include(<lib3mf_implicit.hpp>)
+    {
+        const auto wrapper = Lib3MF::CWrapper::loadLibrary();
+        const auto model = wrapper->CreateModel();
+        model->QueryReader("3mf")->ReadFromFile(path.toStdString());
+        int textures = 0;
+        for (auto it = model->GetTexture2Ds(); it->MoveNext();)
+            ++textures;
+        QCOMPARE(textures, 1);
+    }
+#endif
+
+    // Opened, the scene is one layer, every item placed by its transform.
+    Document flat;
+    QCOMPARE(flat.loadMesh(path), 0);
+    QCOMPARE(flat.meshCount(), 1);
+    QCOMPARE(flat.mesh(0).mesh.FN(), 6);
+    bool movedCorner = false;
+    for (const VCGVertex &v : flat.mesh(0).mesh.vert)
+        movedCorner |= (v.cP() - VCGMesh::CoordType(12, 3, 0)).Norm() < 1e-5f;
+    QVERIFY(movedCorner);
+}
+
 // TrueForm is a second, independent OBJ/STL reader-writer. It exists precisely so a file
 // one parser rejects can be opened by another, so the test forces it to be the reader for
 // both extensions rather than accepting whichever plugin happens to be registered first.
@@ -5536,7 +5900,7 @@ void writeSurveyGrid(const QString &path, bool byPose)
 }
 #endif
 
-// The grid measured in docs/design/proposals/las_support.md §2: read without an origin, its
+// The grid measured in docs/design/history/las_support.md §2: read without an origin, its
 // 10,000 points came back as 4 columns and 1 row, up to 99 mm off. With one, every point is
 // where the file puts it, to well under 0.01 mm, and a save writes the true coordinates back.
 void DocumentTests::e57FarFromZeroKeepsItsPrecision()
@@ -5598,8 +5962,8 @@ void DocumentTests::e57FarFromZeroKeepsItsPrecision()
 
     // A file near zero sets none.
     {
-        const QString near = dir.filePath(QStringLiteral("near.e57"));
-        e57::Writer writer(near.toStdString(), e57::WriterOptions{});
+        const QString nearPath = dir.filePath(QStringLiteral("near.e57"));
+        e57::Writer writer(nearPath.toStdString(), e57::WriterOptions{});
         e57::Data3D scan;
         scan.guid = "near";
         scan.pointCount = 2;
@@ -5613,17 +5977,17 @@ void DocumentTests::e57FarFromZeroKeepsItsPrecision()
         writer.WriteData3DData(scan, points);
         writer.Close();
         Document doc;
-        QCOMPARE(doc.loadMesh(near), 0);
+        QCOMPARE(doc.loadMesh(nearPath), 0);
         QVERIFY(!doc.origin().has_value());
         QVERIFY(std::abs(doc.mesh(0).mesh.vert[1].cP()[0] - 2.0f) < 1e-6);
 
         // Nor does a far one joining it: the document, whose layer is in the file's
         // coordinates, could hold it only to a quarter of a meter, so it is refused, saying
         // why, and the document is as it was.
-        const QString far = dir.filePath(QStringLiteral("far.e57"));
-        writeSurveyGrid(far, false);
+        const QString farPath = dir.filePath(QStringLiteral("far.e57"));
+        writeSurveyGrid(farPath, false);
         QString why;
-        QVERIFY(doc.loadMesh(far, &why) != 0);
+        QVERIFY(doc.loadMesh(farPath, &why) != 0);
         QVERIFY2(why.contains(QStringLiteral("File > New")), qPrintable(why));
         QCOMPARE(doc.meshCount(), 1);
         QVERIFY(!doc.origin().has_value());
@@ -5729,7 +6093,7 @@ int lasGridIndex(const vcg::Point3d &origin, const vcg::Point3f &p, double *erro
 } // namespace
 #endif
 
-// LAS (docs/design/proposals/las_support.md §4, §5): the survey grid, far from zero, keeps
+// LAS (docs/design/data_model.md#las-and-laz): the survey grid, far from zero, keeps
 // every point to the file's precision through load, save as LAZ and load again, with its
 // fields. LAS 1.2 is written back as 1.2; the 1.4 file's classifications above 31 need 1.4.
 void DocumentTests::lasFarFromZeroKeepsItsPrecision()
@@ -6638,15 +7002,15 @@ void DocumentTests::materialsRoundTripThroughGltfAndUsd()
         const Document::MeshEntry &entry = loaded.mesh(0);
         QCOMPARE(int(entry.materialSet.entries.size()), 1);
         const MeshIOMaterialSlot &back = entry.materialSet.entries[0];
-        const auto near = [](float a, float b) { return std::abs(a - b) < 1e-3f; };
-        QVERIFY2(near(back.baseColorFactor[0], 0.5f) && near(back.baseColorFactor[1], 0.25f)
-                && near(back.baseColorFactor[2], 1.0f) && near(back.baseColorFactor[3], 0.75f), qPrintable(name));
-        QVERIFY2(near(back.roughnessFactor, 0.6f) && near(back.metallicFactor, 0.7f), qPrintable(name));
-        QVERIFY2(near(back.normalScale, 0.5f), qPrintable(name));
-        QVERIFY2(near(back.emissiveFactor[0], 1.0f) && near(back.emissiveFactor[1], 0.5f)
-                && near(back.emissiveFactor[2], 0.0f), qPrintable(name));
+        const auto approx = [](float a, float b) { return std::abs(a - b) < 1e-3f; };
+        QVERIFY2(approx(back.baseColorFactor[0], 0.5f) && approx(back.baseColorFactor[1], 0.25f)
+                && approx(back.baseColorFactor[2], 1.0f) && approx(back.baseColorFactor[3], 0.75f), qPrintable(name));
+        QVERIFY2(approx(back.roughnessFactor, 0.6f) && approx(back.metallicFactor, 0.7f), qPrintable(name));
+        QVERIFY2(approx(back.normalScale, 0.5f), qPrintable(name));
+        QVERIFY2(approx(back.emissiveFactor[0], 1.0f) && approx(back.emissiveFactor[1], 0.5f)
+                && approx(back.emissiveFactor[2], 0.0f), qPrintable(name));
         QCOMPARE(back.alphaMode, MeshIOAlphaMode::Mask);
-        QVERIFY2(near(back.alphaCutoff, 0.3f), qPrintable(name));
+        QVERIFY2(approx(back.alphaCutoff, 0.3f), qPrintable(name));
         QCOMPARE(back.roughnessTexture.channel, C::G);
         QCOMPARE(back.metallicTexture.channel, C::B);
         QCOMPARE(back.occlusionTexture.channel, C::R);
@@ -6903,7 +7267,8 @@ void DocumentTests::savingWritesTheTexturesNoFileHolds()
     MeshIOSaveOptions options;
     options.mask = vcg::tri::io::Mask::IOM_VERTCOORD | vcg::tri::io::Mask::IOM_FACEINDEX
         | vcg::tri::io::Mask::IOM_WEDGTEXCOORD;
-    for (const QString &ext : { QStringLiteral("ply"), QStringLiteral("obj"), QStringLiteral("gltf") }) {
+    for (const QString &ext : { QStringLiteral("ply"), QStringLiteral("obj"), QStringLiteral("gltf"),
+                                QStringLiteral("3mf") }) {
         QVERIFY(QDir(dir.path()).mkpath(ext));
         const QString path = dir.filePath(ext + QStringLiteral("/saved.") + ext);
         Document saving;

@@ -3,6 +3,7 @@
 #include "document.h"
 #include "meshfilterpluginmanager.h"
 #include "meshscalars.h"
+#include "nearestelement.h"
 #include "textureassociationutils.h"
 #include "viewpointoccluder.h"
 #include "viewtrackball.h"
@@ -19,6 +20,7 @@
 #include <vcg/complex/allocate.h>
 #include <vcg/complex/algorithms/clean.h>
 #include <vcg/complex/algorithms/convex_hull.h>
+#include <vcg/complex/algorithms/geodesic.h>
 #include <vcg/complex/algorithms/parametrization/distortion.h>
 #include <vcg/complex/algorithms/parametrization/texel_coverage.h>
 #include <vcg/complex/algorithms/parametrization/uv_utils.h>
@@ -33,6 +35,7 @@
 #include <vcg/space/intersection2.h>
 #include <vcg/math/base.h>
 #include <vcg/space/colorspace.h>
+#include <vcg/space/distance3.h>
 #include <vcg/space/fitting3.h>
 #include <vcg/space/triangle3.h>
 #include <algorithm>
@@ -77,6 +80,8 @@ constexpr QLatin1StringView kFilterSelectCoplanar("select_coplanar_faces");
 constexpr QLatin1StringView kFilterSelectOutlier("select_outliers");
 constexpr QLatin1StringView kFilterSelectByRectangle("select_by_screen_rectangle");
 constexpr QLatin1StringView kFilterSelectByPolygon("select_by_screen_polygon");
+constexpr QLatin1StringView kFilterSelectByPoint("select_by_screen_point");
+constexpr QLatin1StringView kFilterSelectEdgePath("select_edges_by_shortest_path");
 
 
 // Flag the faces of `mesh` that sit on a texel of an unwanted kind (the TexelCoverage::FaceFlag
@@ -150,57 +155,260 @@ void updateGeometryAfterDeletion(VCGMesh &mesh)
         vcg::tri::UpdateNormal<VCGMesh>::PerVertexNormalizedPerFaceNormalized(mesh);
 }
 
-// Grow or shrink one kind of selection by a ring, working from the incidence of cells (faces
-// or polyline edges) and vertices, and writing only the kind it was asked about. The classic
-// path goes from faces to vertices and back through vcglib's helpers, which clear the vertex
-// selection on the way: on a selection made as vertices that left nothing selected, and on
-// one made as faces it left a vertex selection nobody had asked for.
-//
-// Every decision is made from the selection as it stood, and applied afterwards, so one call
-// moves the border by exactly one ring however the cells happen to be numbered. Faces and
-// edges are the same algorithm on a different container: a cell has N corners.
-template <int N, class Cells>
-void dilateCellSelection(VCGMesh &mesh, Cells &cells)
+// Calls fn(corners, n, selected, select) for every live face; select(bool) sets its selection.
+template <class Fn>
+void forEachSelectableFace(VCGMesh &mesh, Fn fn)
 {
-    std::vector<char> inSelectedCell(mesh.vert.size(), 0);
-    for (const auto &c : cells) {
-        if (c.IsD() || !c.IsS())
-            continue;
-        for (int k = 0; k < N; ++k)
-            inSelectedCell[vcg::tri::Index(mesh, c.cV(k))] = 1;
-    }
-    for (auto &c : cells) {
-        if (c.IsD() || c.IsS())
-            continue;
-        for (int k = 0; k < N; ++k) {
-            if (inSelectedCell[vcg::tri::Index(mesh, c.cV(k))]) {
-                c.SetS();
-                break;
-            }
+    for (VCGFace &f : mesh.face)
+        if (!f.IsD()) {
+            const VCGVertex *corners[3] = { f.cV(0), f.cV(1), f.cV(2) };
+            fn(corners, 3, f.IsS(), [&f](bool on) { on ? f.SetS() : f.ClearS(); });
         }
-    }
 }
 
-template <int N, class Cells>
-void erodeCellSelection(VCGMesh &mesh, Cells &cells)
+void setFaceEdgeSelected(VCGFace &f, int side, bool on)
 {
-    std::vector<char> inUnselectedCell(mesh.vert.size(), 0);
-    for (const auto &c : cells) {
-        if (c.IsD() || c.IsS())
-            continue;
-        for (int k = 0; k < N; ++k)
-            inUnselectedCell[vcg::tri::Index(mesh, c.cV(k))] = 1;
+    on ? f.SetFaceEdgeS(side) : f.ClearFaceEdgeS(side);
+}
+
+// The same for every edge: the edges of a polyline and the sides of the faces. A side is stored
+// on each face that shares it, so it is visited once per face, and a rule that looks only at its
+// two ends and its own selection leaves those copies agreeing with no adjacency to consult. The
+// diagonals inside the faces of a polygon mesh (faux) are not edges of it and are left out.
+template <class Fn>
+void forEachSelectableEdge(VCGMesh &mesh, Fn fn)
+{
+    for (VCGEdge &e : mesh.edge)
+        if (!e.IsD()) {
+            const VCGVertex *ends[2] = { e.cV(0), e.cV(1) };
+            fn(ends, 2, e.IsS(), [&e](bool on) { on ? e.SetS() : e.ClearS(); });
+        }
+    for (VCGFace &f : mesh.face)
+        for (int k = 0; k < 3 && !f.IsD(); ++k)
+            if (!f.IsF(k)) {
+                const VCGVertex *ends[2] = { f.cV(k), f.cV((k + 1) % 3) };
+                fn(ends, 2, f.IsFaceEdgeS(k), [&f, k](bool on) { setFaceEdgeSelected(f, k, on); });
+            }
+}
+
+void clearEdgeSelection(VCGMesh &mesh)
+{
+    vcg::tri::UpdateSelection<VCGMesh>::EdgeClear(mesh);
+    vcg::tri::UpdateFlags<VCGMesh>::FaceClearFaceEdgeS(mesh);
+}
+
+// The shortest chain of edges from one vertex to another, both included; empty when none joins
+// them. Needs VF adjacency and vertex marks. The search writes its distances into the vertex
+// scalar, which is the user's, so it is put back.
+std::vector<const VCGVertex *> shortestEdgePath(VCGMesh &mesh, VCGVertex *from, VCGVertex *to)
+{
+    // The search steps along every side of a face. A side that is only a diagonal inside a
+    // polygon costs more than any path may.
+    constexpr float kNoWay = std::numeric_limits<float>::max();
+    const auto cost = [](const VCGVertex *a, const VCGVertex *b) {
+        for (vcg::face::VFIterator<VCGFace> it(const_cast<VCGVertex *>(a)); !it.End(); ++it) {
+            const int k = it.I(), previous = (k + 2) % 3;
+            if ((it.f->cV((k + 1) % 3) == b && !it.f->IsF(k))
+                || (it.f->cV(previous) == b && !it.f->IsF(previous)))
+                return vcg::Distance(a->cP(), b->cP());
+        }
+        return kNoWay;
+    };
+    std::vector<float> scalar;
+    scalar.reserve(mesh.vert.size());
+    for (const VCGVertex &v : mesh.vert)
+        scalar.push_back(v.cQ());
+    auto parent = vcg::tri::Allocator<VCGMesh>::AddPerVertexAttribute<VCGVertex *>(mesh);
+    for (VCGVertex &v : mesh.vert)
+        parent[v] = nullptr;
+    // From the far end, so that following the parents gives the path in order.
+    vcg::tri::Geodesic<VCGMesh>::PerVertexDijkstraCompute(mesh, { to }, cost, kNoWay, nullptr, nullptr,
+                                                          &parent, false, from);
+    std::vector<const VCGVertex *> path;
+    if (parent[from])
+        for (VCGVertex *v = from; path.push_back(v), v != to; )
+            v = parent[v];
+    vcg::tri::Allocator<VCGMesh>::DeletePerVertexAttribute(mesh, parent);
+    for (size_t i = 0; i < mesh.vert.size(); ++i)
+        mesh.vert[i].Q() = scalar[i];
+    return path;
+}
+
+// What lies under one point of the view. Screen distances are in viewport heights, so that they
+// are the same across and down.
+class ScreenPointPick
+{
+public:
+    ScreenPointPick(const QMatrix4x4 &mvp, double aspect, double x, double y)
+        : m_mvp(mvp), m_aspect(aspect), m_ndcX(2 * x - 1), m_ndcY(2 * y - 1), m_point(x * aspect, y, 0)
+    {
     }
-    for (auto &c : cells) {
-        if (c.IsD() || !c.IsS())
-            continue;
-        for (int k = 0; k < N; ++k) {
-            if (inUnselectedCell[vcg::tri::Index(mesh, c.cV(k))]) {
-                c.ClearS();
-                break;
+
+    // The face nearest to the viewer among those covering the point, or null. With `uvSpace` the
+    // corners are the UVs `ioMask` says the mesh has. The point is written as a combination of
+    // the corners before the divide by w, so a face reaching behind the eye is handled exactly.
+    VCGFace *frontFace(VCGMesh &mesh, int ioMask, bool uvSpace)
+    {
+        m_uvSpace = uvSpace;
+        m_ioMask = ioMask;
+        VCGFace *best = nullptr;
+        double bestDepth = std::numeric_limits<double>::max();
+        for (VCGFace &f : mesh.face) {
+            vcg::Point3f corner[3];
+            if (f.IsD() || !corners(f, corner))
+                continue;
+            QVector4D c[3];
+            vcg::Point2d v[3];
+            for (int k = 0; k < 3; ++k) {
+                c[k] = clip(corner[k]);
+                v[k] = { c[k].x() - m_ndcX * c[k].w(), c[k].y() - m_ndcY * c[k].w() };
+            }
+            const double l[3] = { v[1] ^ v[2], v[2] ^ v[0], v[0] ^ v[1] };
+            const double sum = l[0] + l[1] + l[2];
+            if (sum == 0 || l[0] * sum < 0 || l[1] * sum < 0 || l[2] * sum < 0)
+                continue;
+            const double w = (l[0] * c[0].w() + l[1] * c[1].w() + l[2] * c[2].w()) / sum;
+            const double depth = (l[0] * c[0].z() + l[1] * c[1].z() + l[2] * c[2].z()) / sum / w;
+            if (w > kNearW && depth < bestDepth) {
+                bestDepth = depth;
+                best = &f;
+            }
+        }
+        return best;
+    }
+
+    // The corner of a face nearest to the point on screen (`a`), or its nearest side (`a`, `b`),
+    // leaving out the diagonals of a polygon mesh. Parts behind the eye are not candidates.
+    void nearestOnFace(const VCGFace &f, bool edges, const VCGVertex *&a, const VCGVertex *&b) const
+    {
+        vcg::Point3f corner[3];
+        corners(f, corner);
+        double best = std::numeric_limits<double>::max();
+        for (int k = 0; k < 3; ++k) {
+            const int n = edges ? (k + 1) % 3 : k;
+            double t = 0;
+            const double d = edges && f.IsF(k) ? best : distance(corner[k], corner[n], t);
+            if (d < best) {
+                best = d;
+                a = f.cV(k);
+                b = f.cV(n);
             }
         }
     }
+
+    // The same among all the vertices, or edges, within `tolerance` of the point: the nearest on
+    // screen of those no farther from the viewer than the first of them plus 2% of the layer's
+    // size. `viewDistance` gives a point's distance from the viewer.
+    template <class ViewDistance>
+    void nearestWithin(VCGMesh &mesh, bool edges, double tolerance, ViewDistance viewDistance,
+                       const VCGVertex *&a, const VCGVertex *&b) const
+    {
+        const auto forEachCandidate = [&](auto fn) {
+            const auto consider = [&](const VCGVertex *p, const VCGVertex *q) {
+                double t = 0;
+                const double d = distance(p->cP(), q->cP(), t);
+                if (d <= tolerance)
+                    fn(p, q, d, double(viewDistance(p->cP() + (q->cP() - p->cP()) * float(t))));
+            };
+            if (edges)
+                forEachSelectableEdge(mesh, [&](const VCGVertex *const *ends, int, bool, auto) {
+                    consider(ends[0], ends[1]);
+                });
+            else
+                for (const VCGVertex &v : mesh.vert)
+                    if (!v.IsD())
+                        consider(&v, &v);
+        };
+        double front = std::numeric_limits<double>::max();
+        forEachCandidate([&](auto, auto, double, double depth) { front = std::min(front, depth); });
+        front += 0.02 * mesh.bbox.Diag();
+        double best = std::numeric_limits<double>::max();
+        forEachCandidate([&](const VCGVertex *p, const VCGVertex *q, double d, double depth) {
+            if (depth <= front && d < best) {
+                best = d;
+                a = p;
+                b = q;
+            }
+        });
+    }
+
+private:
+    static constexpr double kNearW = 1e-6;
+
+    QVector4D clip(const vcg::Point3f &p) const { return m_mvp * QVector4D(p.X(), p.Y(), p.Z(), 1.0f); }
+
+    bool corners(const VCGFace &f, vcg::Point3f *corner) const
+    {
+        for (int k = 0; k < 3; ++k) {
+            corner[k] = f.cP(k);
+            if (m_uvSpace) {
+                corner[k].Z() = 0;
+                if (!vcgFaceCornerUV(m_ioMask, f, k, corner[k].X(), corner[k].Y()))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // On screen, from the point to the segment pq, which may be a single point; `t` is where the
+    // nearest point falls along it. Infinite when an end is behind the eye.
+    double distance(const vcg::Point3f &p, const vcg::Point3f &q, double &t) const
+    {
+        const QVector4D cp = clip(p), cq = clip(q);
+        if (cp.w() <= kNearW || cq.w() <= kNearW)
+            return std::numeric_limits<double>::infinity();
+        const vcg::Point3d sp(m_aspect * (cp.x() / cp.w() + 1) / 2, (cp.y() / cp.w() + 1) / 2.0, 0);
+        const vcg::Point3d sq(m_aspect * (cq.x() / cq.w() + 1) / 2, (cq.y() / cq.w() + 1) / 2.0, 0);
+        const double length = vcg::Distance(sp, sq);
+        if (length == 0)
+            return vcg::Distance(sp, m_point);
+        vcg::Point3d closest;
+        double d = 0;
+        vcg::SegmentPointDistance(vcg::Segment3d(sp, sq), m_point, closest, d);
+        t = vcg::Distance(sp, closest) / length;
+        return d;
+    }
+
+    QMatrix4x4 m_mvp;
+    double m_aspect, m_ndcX, m_ndcY;
+    vcg::Point3d m_point;
+    bool m_uvSpace = false;
+    int m_ioMask = 0;
+};
+
+// Edges, polyline ones and triangle sides together, each counted once.
+std::size_t selectedEdgeCount(const VCGMesh &mesh)
+{
+    using Sel = vcg::tri::UpdateSelection<VCGMesh>;
+    return Sel::EdgeCount(mesh) + Sel::FaceEdgeCount(mesh);
+}
+
+// Grow or shrink one kind of selection by a ring, working from the incidence of cells (faces
+// or edges, as one of the two visitors above lists them) and vertices, and writing only the
+// kind it was asked about. The classic path goes from faces to vertices and back through
+// vcglib's helpers, which clear the vertex selection on the way: on a selection made as
+// vertices that left nothing selected, and on one made as faces it left a vertex selection
+// nobody had asked for.
+//
+// Every decision is made from the selection as it stood, and applied afterwards, so one call
+// moves the border by exactly one ring however the cells happen to be numbered. Growing and
+// shrinking are one rule: a cell takes the state of any cell it shares a vertex with that is
+// already in the wanted one.
+template <class ForEachCell>
+void moveSelectionBorder(VCGMesh &mesh, ForEachCell forEach, bool grow)
+{
+    std::vector<char> reached(mesh.vert.size(), 0);
+    forEach([&](const VCGVertex *const *corners, int n, bool selected, auto) {
+        for (int k = 0; k < n && selected == grow; ++k)
+            reached[vcg::tri::Index(mesh, corners[k])] = 1;
+    });
+    forEach([&](const VCGVertex *const *corners, int n, bool selected, auto select) {
+        for (int k = 0; k < n && selected != grow; ++k)
+            if (reached[vcg::tri::Index(mesh, corners[k])]) {
+                select(grow);
+                break;
+            }
+    });
 }
 
 // Calls fn(corners, n) for every live face and polyline edge: a vertex's neighbours are the
@@ -317,7 +525,7 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         if (params.getBool(QStringLiteral("allFaces")))
             Sel::FaceAll(mesh);
         if (params.getBool(QStringLiteral("allEdges")))
-            Sel::EdgeAll(mesh);
+            forEachSelectableEdge(mesh, [](auto, int, bool, auto select) { select(true); });
         return selectionResult(
             meshIndex,
             entry,
@@ -330,15 +538,55 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         if (params.getBool(QStringLiteral("allFaces")))
             Sel::FaceClear(mesh);
         if (params.getBool(QStringLiteral("allEdges")))
-            Sel::EdgeClear(mesh);
+            clearEdgeSelection(mesh);
         return selectionResult(
             meshIndex,
             entry,
             QObject::tr("Clear selection on '%1'").arg(entry.name));
     }
 
+    if (filterId == QString::fromLatin1(kFilterSelectEdgePath)) {
+        const auto vertexAt = [&](const QString &id) {
+            const QVector3D p = params.getPoint3f(id);
+            return nearestVertex(mesh, { p.x(), p.y(), p.z() });
+        };
+        VCGVertex *const start = vertexAt(QStringLiteral("startPoint"));
+        VCGVertex *const end = vertexAt(QStringLiteral("endPoint"));
+        if (start == end)
+            return fail(QObject::tr("Both points are closest to the same vertex: choose two points farther apart."));
+        const std::vector<const VCGVertex *> path = shortestEdgePath(mesh, start, end);
+        if (path.empty())
+            return fail(QObject::tr("No chain of edges joins the two points on '%1'.").arg(entry.name));
+
+        const QString mode = params.getEnum(QStringLiteral("mode"));
+        if (mode == QStringLiteral("replace"))
+            clearEdgeSelection(mesh);
+        // A shortest path meets a vertex once, so its edges are those whose ends are one step
+        // apart along it, whichever face they are seen from.
+        std::vector<int> step(mesh.vert.size(), -2);
+        double length = 0;
+        for (size_t i = 0; i < path.size(); ++i) {
+            step[vcg::tri::Index(mesh, path[i])] = int(i);
+            if (i > 0)
+                length += vcg::Distance(path[i - 1]->cP(), path[i]->cP());
+        }
+        forEachSelectableEdge(mesh, [&](const VCGVertex *const *ends, int, bool, auto select) {
+            const int a = step[vcg::tri::Index(mesh, ends[0])], b = step[vcg::tri::Index(mesh, ends[1])];
+            if (a >= 0 && b >= 0 && std::abs(a - b) == 1)
+                select(mode != QStringLiteral("subtract"));
+        });
+        const int edges = int(path.size()) - 1;
+        MeshFilterRunResult result = selectionResult(
+            meshIndex, entry, QObject::tr("Select shortest path on '%1'").arg(entry.name),
+            { QObject::tr("Shortest path: %1 edges, length %2.").arg(edges).arg(length) });
+        result.outputValues["edges"] = edges;
+        result.outputValues["length"] = length;
+        return result;
+    }
+
     if (filterId == QString::fromLatin1(kFilterSelectByRectangle)
-        || filterId == QString::fromLatin1(kFilterSelectByPolygon)) {
+        || filterId == QString::fromLatin1(kFilterSelectByPolygon)
+        || filterId == QString::fromLatin1(kFilterSelectByPoint)) {
         // Build the projection that maps a mesh element to normalized screen
         // coordinates. Two spaces are supported: the 3D trackball view, and the
         // UV/parametrization view (ortho projection of texture coordinates).
@@ -378,6 +626,68 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
             const QVector3D t =
                 entry.transform.inverted().mapVector(-cam.cameraViewDirection()).normalized();
             towardViewerLocal = vcg::Point3f(t.x(), t.y(), t.z());
+        }
+
+        if (filterId == QString::fromLatin1(kFilterSelectByPoint)) {
+            const QString element = params.getEnum(QStringLiteral("element"));
+            const QString mode = params.getEnum(QStringLiteral("mode"));
+            ScreenPointPick pick(mvp, aspect, params.getDouble(QStringLiteral("screen_x")),
+                                 params.getDouble(QStringLiteral("screen_y")));
+            VCGFace *const face = pick.frontFace(mesh, uvSpace ? entry.ioMask : 0, uvSpace);
+            const auto wanted = [&mode](bool selected) {
+                return mode == QStringLiteral("toggle") ? !selected : mode != QStringLiteral("subtract");
+            };
+            const bool replace = mode == QStringLiteral("replace");
+
+            const VCGVertex *a = nullptr, *b = nullptr;   // the vertex, or the ends of the edge
+            if (element != QStringLiteral("face")) {
+                const bool edges = element == QStringLiteral("edge");
+                if (face) {
+                    pick.nearestOnFace(*face, edges, a, b);
+                } else if (!uvSpace) {
+                    // No surface there: the nearest vertex or edge within the tolerance, among
+                    // those about as near to the viewer as the first of them, so that a click on
+                    // a point cloud does not go through it.
+                    pick.nearestWithin(mesh, edges, params.getDouble(QStringLiteral("tolerance")),
+                        [&](const vcg::Point3f &p) {
+                            return orthographicView ? -(p * towardViewerLocal) : vcg::Distance(p, eyeLocal);
+                        }, a, b);
+                }
+            }
+            QString what;
+            if (element == QStringLiteral("face") && face) {
+                const bool on = wanted(face->IsS());
+                if (replace)
+                    Sel::FaceClear(mesh);
+                on ? face->SetS() : face->ClearS();
+                what = on ? QObject::tr("Face selected.") : QObject::tr("Face deselected.");
+            } else if (element == QStringLiteral("vertex") && a) {
+                VCGVertex &v = mesh.vert[vcg::tri::Index(mesh, a)];
+                const bool on = wanted(v.IsS());
+                if (replace)
+                    Sel::VertexClear(mesh);
+                on ? v.SetS() : v.ClearS();
+                what = on ? QObject::tr("Vertex selected.") : QObject::tr("Vertex deselected.");
+            } else if (element == QStringLiteral("edge") && a) {
+                // On every face that shares it, found by its two ends.
+                const auto forThisEdge = [&](auto fn) {
+                    forEachSelectableEdge(mesh, [&](const VCGVertex *const *ends, int, bool selected, auto select) {
+                        if ((ends[0] == a && ends[1] == b) || (ends[0] == b && ends[1] == a))
+                            fn(selected, select);
+                    });
+                };
+                bool selected = false;
+                forThisEdge([&](bool s, auto) { selected = selected || s; });
+                const bool on = wanted(selected);
+                if (replace)
+                    clearEdgeSelection(mesh);
+                forThisEdge([&](bool, auto select) { select(on); });
+                what = on ? QObject::tr("Edge selected.") : QObject::tr("Edge deselected.");
+            } else {
+                return fail(QObject::tr("Nothing to select at that point of '%1'.").arg(entry.name));
+            }
+            return selectionResult(meshIndex, entry,
+                                   QObject::tr("Select by point on '%1'").arg(entry.name), { what });
         }
 
         // The region of the screen that selects, in normalized coordinates (origin
@@ -452,9 +762,8 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
 
         const QString element = params.getEnum(QStringLiteral("element"));
         const QString mode = params.getEnum(QStringLiteral("mode"));
-        // Edges are the edges of a polyline, each taken by its midpoint as a face is by its
-        // barycenter. The sides of a triangle are not edges here: a triangle mesh stores no
-        // edges, and selection works on the elements a layer has.
+        // Edges are the edges of a polyline and the sides of the faces, each taken by its
+        // midpoint as a face is by its barycenter.
         const bool doEdges = (element == QStringLiteral("edge"));
         const bool doFaces = (element == QStringLiteral("face"));
 
@@ -464,7 +773,7 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         // along the view direction instead). The occlusion query is
         // delegated to ViewpointOccluder (embree when built, vcglib grid otherwise),
         // cached by geometryRevision so repeated drags reuse it. 3D, faces and edges (by
-        // their midpoint): a polyline is hidden only by faces of its own layer, and a
+        // their midpoint): an edge is hidden only by faces of its own layer, and a
         // polyline alone has nothing to hide behind.
         const bool visibleOnly =
             params.getBool(QStringLiteral("visible_only")) && !uvSpace && (doFaces || doEdges)
@@ -476,10 +785,10 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
 
         if (doFaces && mesh.FN() <= 0)
             return fail(QObject::tr("Current mesh has no faces."));
-        if (doEdges && mesh.EN() <= 0)
+        if (doEdges && mesh.EN() <= 0 && mesh.FN() <= 0)
             return fail(QObject::tr("Current mesh has no edges."));
-        if (doEdges && uvSpace)
-            return fail(QObject::tr("Edges have no UV coordinates: select them in the 3D view."));
+        if (doEdges && uvSpace && mesh.FN() <= 0)
+            return fail(QObject::tr("The edges of a polyline have no UV coordinates: select them in the 3D view."));
         const auto hidden = [&](const vcg::Point3f &p) {
             return visibleOnly
                 && (orthographicView ? occluder->isOccludedAlong(p, towardViewerLocal)
@@ -545,13 +854,14 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         const bool subtract = !regroup && (mode == QStringLiteral("subtract"));
         if (regroup || mode == QStringLiteral("replace")) {
             if (doEdges) {
-                Sel::EdgeClear(mesh);
+                clearEdgeSelection(mesh);
             } else if (doFaces) {
                 Sel::FaceClear(mesh);
             } else {
                 Sel::VertexClear(mesh);
             }
         }
+        const std::size_t edgesBefore = doEdges ? selectedEdgeCount(mesh) : 0;
         QElapsedTimer timer;
         timer.start();
         unsigned nThreads = 1;
@@ -562,6 +872,7 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
             // "select what projects inside" rule is exactly right. Single pass —
             // vertices are shared between faces, so parallel writes are avoided.
             const int ioMask = entry.ioMask;
+            std::vector<std::pair<VCGFace *, int>> hitSides;
             for (VCGFace &f : mesh.face) {
                 if (f.IsD())
                     continue;
@@ -580,6 +891,13 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                     } else if (!f.IsS()) {
                         f.SetS(); ++changed;
                     }
+                } else if (doEdges) {
+                    for (int k = 0; k < 3; ++k) {
+                        const int n = (k + 1) % 3;
+                        const vcg::Point3f ends[2] = { { u[k], v[k], 0.0f }, { u[n], v[n], 0.0f } };
+                        if (!f.IsF(k) && hitBy(ends, 2))
+                            hitSides.push_back({ &f, k });
+                    }
                 } else {
                     for (int c = 0; c < 3; ++c) {
                         VCGVertex *vp = f.V(c);
@@ -591,6 +909,22 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                             vp->SetS(); ++changed;
                         }
                     }
+                }
+            }
+            // The two sides of a seam lie apart in the layout but are one edge: taking either
+            // takes it on every face around it.
+            if (!hitSides.empty()) {
+                VCGMeshFFAdjScope _ffAdj(mesh);
+                vcg::tri::UpdateTopology<VCGMesh>::FaceFace(mesh);
+                for (const auto &[first, firstSide] : hitSides) {
+                    VCGFace *f = first;
+                    int k = firstSide;
+                    do {
+                        setFaceEdgeSelected(*f, k, !subtract);
+                        VCGFace *const next = f->FFp(k);
+                        k = f->FFi(k);
+                        f = next;
+                    } while (f != first || k != firstSide);
                 }
             }
         } else {
@@ -612,6 +946,18 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                             f.SetS(); ++local;
                         }
                     }
+                } else if (doEdges) {
+                    // Each face judges its own copy of a side. The ends go in the same order
+                    // from every face, so that rounding cannot make the copies disagree.
+                    for (std::size_t i = lo; i < hi; ++i) {
+                        VCGFace &f = mesh.face[i];
+                        for (int k = 0; k < 3 && !f.IsD(); ++k) {
+                            const auto [a, b] = std::minmax({ f.cV(k), f.cV((k + 1) % 3) });
+                            const vcg::Point3f ends[2] = { a->cP(), b->cP() };
+                            if (!f.IsF(k) && hitBy(ends, 2))
+                                setFaceEdgeSelected(f, k, !subtract);
+                        }
+                    }
                 } else {
                     for (std::size_t i = lo; i < hi; ++i) {
                         VCGVertex &v = mesh.vert[i];
@@ -630,8 +976,9 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                 return local;
             };
 
-            // Polylines are small next to faces and vertices: their edges take one pass below.
-            const std::size_t elemCount = doEdges ? 0 : doFaces ? mesh.face.size() : mesh.vert.size();
+            // Sides are judged face by face. Polylines are small next to faces and vertices:
+            // their edges take one pass below.
+            const std::size_t elemCount = (doFaces || doEdges) ? mesh.face.size() : mesh.vert.size();
             nThreads = std::max(1u, std::thread::hardware_concurrency());
             if (elemCount < 200000)
                 nThreads = 1; // thread setup isn't worth it below this size
@@ -659,13 +1006,8 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
                     if (e.IsD())
                         continue;
                     const vcg::Point3f ends[2] = { e.cP(0), e.cP(1) };
-                    if (!hitBy(ends, 2))
-                        continue;
-                    if (subtract) {
-                        if (e.IsS()) { e.ClearS(); ++changed; }
-                    } else if (!e.IsS()) {
-                        e.SetS(); ++changed;
-                    }
+                    if (hitBy(ends, 2))
+                        subtract ? e.ClearS() : e.SetS();
                 }
             }
         }
@@ -720,7 +1062,14 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         }
 
         const qint64 elapsedMs = timer.elapsed();
-        const int total = doEdges ? mesh.EN() : doFaces ? mesh.FN() : mesh.VN();
+        // Counted as edges, not as the copies of a side its faces keep: adding only adds and
+        // subtracting only removes, so the difference is what changed.
+        if (doEdges) {
+            const std::size_t edgesAfter = selectedEdgeCount(mesh);
+            changed = int(subtract ? edgesBefore - edgesAfter : edgesAfter - edgesBefore);
+        }
+        // What the pass went over: the sides of the faces are reached through the faces.
+        const int total = doEdges ? mesh.EN() + mesh.FN() : doFaces ? mesh.FN() : mesh.VN();
         const QString elementName = doEdges ? QObject::tr("edges")
             : doFaces ? QObject::tr("faces") : QObject::tr("vertices");
         QStringList messages = {
@@ -731,7 +1080,7 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
             QObject::tr("Projection over %1 %2 took %3 ms across %4 thread(s) "
                         "(GPU overlay update happens afterwards on the render thread).")
                 .arg(total)
-                .arg(elementName)
+                .arg(doEdges && mesh.FN() > 0 ? QObject::tr("faces and polyline edges") : elementName)
                 .arg(elapsedMs)
                 .arg(nThreads)
         };
@@ -982,7 +1331,7 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         if (params.getBool(QStringLiteral("InvFaces")))
             Sel::FaceInvert(mesh);
         if (params.getBool(QStringLiteral("InvEdges")))
-            Sel::EdgeInvert(mesh);
+            forEachSelectableEdge(mesh, [](auto, int, bool selected, auto select) { select(!selected); });
         return selectionResult(
             meshIndex,
             entry,
@@ -1205,14 +1554,14 @@ MeshFilterRunResult SelectFilterPlugin::runFilter(
         || filterId == QString::fromLatin1(kFilterSelectDilate)) {
         const bool erode = (filterId == QString::fromLatin1(kFilterSelectErode));
         const QString element = params.getEnum(QStringLiteral("element"), QStringLiteral("both"));
-        if (element == QStringLiteral("edge") ? mesh.EN() == 0
+        if (element == QStringLiteral("edge") ? mesh.EN() == 0 && mesh.FN() == 0
                                               : element != QStringLiteral("vertex") && mesh.FN() == 0)
             return fail(element == QStringLiteral("edge") ? QObject::tr("Current mesh has no edges.")
                                                           : QObject::tr("Current mesh has no faces."));
         if (element == QStringLiteral("face")) {
-            erode ? erodeCellSelection<3>(mesh, mesh.face) : dilateCellSelection<3>(mesh, mesh.face);
+            moveSelectionBorder(mesh, [&](auto fn) { forEachSelectableFace(mesh, fn); }, !erode);
         } else if (element == QStringLiteral("edge")) {
-            erode ? erodeCellSelection<2>(mesh, mesh.edge) : dilateCellSelection<2>(mesh, mesh.edge);
+            moveSelectionBorder(mesh, [&](auto fn) { forEachSelectableEdge(mesh, fn); }, !erode);
         } else if (element == QStringLiteral("vertex")) {
             erode ? erodeVertexSelection(mesh) : dilateVertexSelection(mesh);
         } else if (erode) {

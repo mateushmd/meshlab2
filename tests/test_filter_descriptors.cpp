@@ -563,7 +563,7 @@ void FilterDescriptorTests::checkParameters(const MeshFilterDescriptor &d,
         }
     }
 
-    // See docs/design/history/filter_names.md: a randomized filter offers a seed, and 0 means
+    // See docs/design/filter_organization.md#randomseed: a randomized filter offers a seed, and 0 means
     // "fresh every run". Which filters must have one is asserted elsewhere; this pins
     // the shape wherever the parameter appears.
     for (const auto &p : d.parameters) {
@@ -701,6 +701,22 @@ void FilterDescriptorTests::checkCodes(const MeshFilterDescriptor &d,
     for (const QString &code : d.outputModifies) {
         if (!outputModifyCodes().contains(code))
             problems << QStringLiteral("unknown outputModifies code '%1'").arg(code);
+    }
+    // outputDrops: what the framework removes after the run (applyDeclaredDrops), so only codes
+    // it knows how to remove, only on a filter that edits the current mesh, and never one the
+    // filter also says it computes.
+    static const QSet<QString> droppable = {
+        QStringLiteral("VC"), QStringLiteral("VQ"), QStringLiteral("VT"), QStringLiteral("VA"),
+        QStringLiteral("VS"), QStringLiteral("FC"), QStringLiteral("FQ"), QStringLiteral("FA"),
+        QStringLiteral("FS"), QStringLiteral("WT")
+    };
+    if (!d.outputDrops.isEmpty() && d.outputDomain != MeshFilterOutputDomain::ModifyCurrentMesh)
+        problems << QStringLiteral("declares outputDrops but does not modify the current mesh");
+    for (const QString &code : d.outputDrops) {
+        if (!droppable.contains(code))
+            problems << QStringLiteral("outputDrops code '%1' is not one the framework removes").arg(code);
+        if (d.outputModifies.contains(code))
+            problems << QStringLiteral("'%1' is in both outputModifies and outputDrops").arg(code);
     }
     for (const QString &code : d.inputPrepare) {
         if (!inputPrepareCodes().contains(code))
@@ -848,7 +864,7 @@ void FilterDescriptorTests::selectionFiltersDeclareWhatTheySelect()
 }
 
 // A filter that writes a scalar (VQ, FQ, EQ) says what it is called, so that the framework does
-// not fall back on the filter's id (docs/design/proposals/scalar_fields.md, section 4).
+// not fall back on the filter's id (docs/design/data_model.md#named-scalars).
 void FilterDescriptorTests::scalarWritersNameWhatTheyWrite()
 {
     static const std::array<std::pair<const char *, const char *>, 3> kCodes { {
@@ -1048,7 +1064,7 @@ void FilterDescriptorTests::transformResultIsDeclaredNotHandWritten()
 // reads two layers changes the current one"). Two mesh parameters, or one defaulting to the
 // current layer, are how a filter names the layer it changes as a parameter -- which is how
 // five filters came to change the other layer while declaring the current one, until
-// 2026-11-01 (docs/design/history/two_layer_filters.md). The exception table fails the run
+// 2026-11-01 (docs/design/filter_organization.md#a-filter-that-reads-two-layers-changes-the-current-one). The exception table fails the run
 // in both directions, so it cannot rot.
 void FilterDescriptorTests::twoLayerFiltersChangeTheCurrentLayer()
 {
@@ -1057,6 +1073,8 @@ void FilterDescriptorTests::twoLayerFiltersChangeTheCurrentLayer()
     static const QHash<QString, QString> exceptions = {
         { QStringLiteral("remesh_isotropically_vcglib"),
           QStringLiteral("the surface to project onto while remeshing; by default the layer's own") },
+        { QStringLiteral("remesh_surface_by_mesh_optimization_hoppe"),
+          QStringLiteral("the points to fit; by default the layer's own vertices, which simplifies it") },
         { QStringLiteral("align_meshes_globally_vcglib"),
           QStringLiteral("moves every layer; the parameter names the one held fixed") },
         { QStringLiteral("align_meshes_globally_open3d"),
@@ -1304,6 +1322,15 @@ void FilterDescriptorTests::searchRanksTheReferenceQueries()
         { "load photo", "Import Image to Current Raster" },
         { "uv seams polyline", "Create Polyline from UV Seams" },
         { "remove_textures", "Remove Textures" },
+        { "triangulate", "Convert to Pure Triangles" },
+        { "voxel remesh", "Remesh Uniformly by Volumetric Resampling" },
+        { "shape key", "Displace Vertices toward Target Mesh" },
+        { "icosphere", "Create Sphere" },
+        { "hollow", "Remesh Uniformly by Volumetric Resampling" },
+        { "wall thickness", "Compute Shape Diameter Function" },
+        { "tsdf", "Reconstruct Surface by Volumetric Merging" },
+        { "deviation reference", "Compute Distance from Reference Mesh" },
+        { "crop surface plane", "Trim Surface by Plane" },
     };
     QStringList misses;
     for (const auto &[query, first] : firsts) {
@@ -1318,6 +1345,11 @@ void FilterDescriptorTests::searchRanksTheReferenceQueries()
         { "quadric", "Quadric Edge Collapse" },
         { "icp", "ICP" },
         { "ball pivot", "Ball Pivoting" },
+        { "quad retopology", "Remesh to Quads" },
+        { "remove doubles", "Remove Duplicate" },
+        { "subsurf", "Subdivide by" },
+        { "uv islands", "Pack UV Charts" },
+        { "estimate point cloud normals", "Compute Point Cloud Normals" },
     };
     for (const auto &[query, group] : groups) {
         int size = 0;

@@ -30,8 +30,8 @@ A **filter category** classifies a *filter*, never a plugin. Two consequences, b
 intended:
 
 - **A plugin may contain filters in any number of categories.** This is structural,
-  not a convention: in `filters.json`, `pluginId` is a **file-level** key while
-  `categories` is a **per-filter** key. `filter_mls` spans five categories,
+  not a convention: a plugin is one `filters.json` (its id comes from the C++
+  `pluginId()`), while `categories` is a **per-filter** key. `filter_mls` spans five categories,
   `filter_igl` spans several, and `filter_basic` still spans multiple categories.
   Plugins are dependency/build units; categories are the user-facing
   classification. See [Filter Organization](filter_organization.md), decisions 1–3.
@@ -74,7 +74,7 @@ A geometry-processing ontology: **11 roots, two levels**. Roots are **nouns**
 a category must be either a root or a declared `Root/Subcategory` pair.
 
 Two levels was chosen for growth. Eleven roots over the 272-filter migration corpus
-of 2026-07-29 was ~25 each; at about 400 filters it remains small enough that a
+of 2026-07-29 was ~25 each; at about 460 filters it remains small enough that a
 flat list becomes unbrowsable as the archive grows toward several hundred more
 implementations, whereas the second level absorbs that.
 
@@ -97,7 +97,7 @@ the MCP server shows a model choosing a category.
 | `Measurement` | `Geometric` · `Topological` · `Statistics` · `UV Mapping` | Reports values; does **not** modify the document |
 | `Document` | `Layer` · `Camera` · `Render` | Document structure and view state |
 
-`Repair` is a root, not a `Meshing` subcategory: it holds 26 filters, and "clean up this broken scan" is a top-level task users come looking
+`Repair` is a root, not a `Meshing` subcategory: it holds 27 filters, and "clean up this broken scan" is a top-level task users come looking
 for, not a variety of meshing. Its subcategories, from the existing filters:
 
 | Subcategory | Covers |
@@ -180,8 +180,8 @@ Discriminators for the borderline cases:
 - **`Parametrization` vs `Texture`** — UVs versus pixels. A filter doing both carries
   both, primary first.
 
-  **Defragmentation is `Parametrization`, not `Texture`.** *Texture Map
-  Defragmentation* is described as "reduce texture atlas fragmentation by **merging
+  **Defragmentation is `Parametrization`, not `Texture`.** *Defragment
+  Texture Atlas* (then *Texture Map Defragmentation*) is described as "reduce texture atlas fragmentation by **merging
   compatible charts** and resampling the texture map", and *Merge Texture Islands*
   merges "islands … with neighbors sharing a common seam". Charts, islands and seams are
   parametrization concepts: the operation is chart surgery, and resampling the image is
@@ -262,7 +262,7 @@ Canonical verbs for the leading word of a name. One meaning each.
 | `Align` | Derive a registration transform between layers | `Register`, `Fit` |
 | `Simplify` | Reduce element count | `Decimate`, `Reduce` |
 | `Subdivide` | Increase element count by splitting | `Refine`\* |
-| `Remesh` | Rebuild tessellation | `Retriangulate`, `Resample` (for surfaces) |
+| `Remesh` | Rebuild tessellation | `Retriangulate`, `Retopologize` (modeling usage), `Resample` (for surfaces) |
 | `Flip` | Reconnect by flipping edges; connectivity changes, vertices do not move | *(`Remesh` is too coarse for it)* |
 | `Cut` | Split a surface along a curve, introducing a boundary | **`Split`** (claimed by layer and element operations) |
 | `Smooth` | Reduce noise in positions/normals, or in a color signal: per vertex (*Smooth Vertex Color*) or in a texture (*Smooth Texture*, 2026-11-12) | `Denoise`, `Fair`, `Blur`, `Relax` |
@@ -287,6 +287,7 @@ Canonical verbs for the leading word of a name. One meaning each.
 | `Render` | Produce an image from the scene | `Draw`, `Snapshot`, `Screenshot` — and not `Create`, which produces a layer |
 | `Defragment` | Reduce the fragmentation of a texture atlas by merging compatible charts and resampling | Admitted **narrowly**, for that alone. It is the term of the paper the filter implements (Maggiordomo et al. 2021); `Merge` describes only half of it, and `Pack` means arranging charts rather than merging them |
 | `Embed` | Make a curve part of a surface's tessellation, so that its segments become mesh edges (2026-10-05, for *Embed Polyline in Surface*) | `Insert`, `Imprint`, `Conform`, `Project` (which moves vertices onto a surface without retriangulating it) |
+| `Reorder` | Change the storage order of elements and nothing else: the same elements, with the same data, stored in another order (2026-12-12, for *Reorder Faces for Vertex Cache (Hoppe)*) | Admitted **narrowly**, for that alone. `Sort` (suggests a key the user chooses), `Optimize` (says nothing about what changes), `Remesh` (rebuilds tessellation) |
 | `Estimate` | Report a result that is explicitly statistical or approximate, where the approximation is something the user needs to know about | Admitted **narrowly**. `Compute` wins wherever the result is exact; the footnote below states the same rule and is where the ratified set ends |
 
 **Attribute-editing verbs**, admitted as a closed group of standard image and signal
@@ -321,7 +322,7 @@ before the renaming rounds began:
   (`Remove Selected Faces`).
 - **`Transfer`, not `Project`.** `Project` described only the raster sub-case;
   `Transfer` covers all domain-to-domain movement, and the raster appears in the
-  object (`Transfer Raster Color to Vertex Color`). `Project` was later admitted for
+  object (`Transfer Color from Current Raster to Vertex`). `Project` was later admitted for
   the unrelated geometric sense — moving vertices onto a surface — and that is the
   only sense it may carry.
 
@@ -362,7 +363,7 @@ display name leads with a word that is not here.
 |---|---|---|
 | Mesh element | `vertex`, `face`, `edge`, `wedge` | `point` (for vertex), `triangle`, `corner` |
 | Per-element qualifier | `per-vertex`, `per-face`, `per-wedge`, `per-mesh` | `vertex-wise`, `PerVertex` in prose |
-| Per-element scalar attribute | `scalar` / `scalar field` (user-facing) · `quality` (code/API only). A layer holds several per element, each **named** (lowercase snake_case, a valid expression identifier and no expression variable, saying what the value is: `geodesic_distance`, `mean_curvature`); the one filters, the color map and the histogram read is **the current scalar** (2026-12-02, [Named Scalars](proposals/scalar_fields.md)) | `quality` in user-facing text, `value`; `active`, `selected` or `primary` scalar for the current one |
+| Per-element scalar attribute | `scalar` / `scalar field` (user-facing) · `quality` (code/API only). A layer holds several per element, each **named** (lowercase snake_case, a valid expression identifier and no expression variable, saying what the value is: `geodesic_distance`, `mean_curvature`); the one filters, the color map and the histogram read is **the current scalar** (2026-12-02, [Named Scalars](history/scalar_fields.md)) | `quality` in user-facing text, `value`; `active`, `selected` or `primary` scalar for the current one |
 | Texture coordinates | `UV` (user-facing), `texcoord` (code/API) | `tex coords`, `UVW`, `st` |
 | UV creation | `parametrization` | `parameterization`, `unwrapping` |
 | Connected piece of a UV layout (2026-10-01) | `UV island` — the faces reachable from one another across edges whose UVs agree on both sides, so the mesh borders and the UV seams bound it | `UV shell` |
@@ -514,6 +515,60 @@ positions. A match through an alias ranks below a direct one.
 | stats | measure |
 | upsample, upsampling, densify | refine |
 
+Words of the modeling community (Blender, Maya, ZBrush) are aliases too (2026-12-21), since
+users coming from those tools bring them. *Retopologize* is a rejected synonym of `Remesh`
+in §3; the rest are below. A word that belongs to a single filter goes in that filter's
+`tags` instead (*shape key* and *blend shape* for *Displace Vertices toward Target Mesh*).
+`Flip` gets no alias to *Invert Face Orientation*: it is an approved verb, reserved for edge
+flipping.
+
+| typed | also finds |
+|---|---|
+| subsurf | subdivide |
+| triangulate, triangulation | triangles |
+| quadrangulate, quadrangulation, quadify | quad |
+| csg | union, difference, intersection |
+| subtract, subtraction | difference |
+| combine | merge, union |
+| doubles, dedupe, deduplicate | duplicate |
+| loose | isolated, unreferenced, connected |
+| island, islands | chart |
+| voxel, voxelize, voxelise, voxelization | volumetric |
+| recalculate, recalc | compute |
+| ngon, ngons | polygon |
+| polys | face, polygon |
+| tris | face |
+| icosphere, uvsphere | sphere |
+| lod | simplify |
+| jitter | displace, noise |
+
+Words of scanning and photogrammetry (CloudCompare, Metashape, RealityCapture) and of the
+Python geometry libraries (Open3D, PCL, trimesh) follow (2026-12-21). `Estimate` is already
+a rejected synonym of `Compute` outside its narrow use, so Open3D's *estimate normals* finds
+the normal filters. Per-filter words are tags: *hollow*, *solidify*, *thicken*, *shell* on
+*Remesh Uniformly by Volumetric Resampling*, which is how an offset or hollowed shell is
+built; *wall thickness* on *Compute Shape Diameter Function*; *tsdf* and *fusion* on
+*Reconstruct Surface by Volumetric Merging*; *scale bar* on *Scale to Known Length*;
+*euclidean clustering* on *Compute Point Cloud Clusters* (radius connectivity, PCL's name for
+it; not DBSCAN, which also needs a minimum neighbor count). Left out: *meshing* (a category
+name), *tin* (a prefix of `Tint`), *noise* for outliers (it finds the noise generators),
+*classify* (no filter does LiDAR classification), and PCL's *sor* and *ror* for outlier
+removal: a typed word also reaches every alias it starts, so *sor* led to `Reorder` through
+*sort* and ranked it above the outlier filters.
+
+| typed | also finds |
+|---|---|
+| deviation, compare, c2c, c2m | distance, hausdorff |
+| subsample, downsample | sample, simplify |
+| crop, clip | trim |
+| slice, bisect | section, trim |
+| stitch, coregister | align |
+| fusion, fuse | volumetric, merge |
+| voxelgrid | voxel |
+| estimate, estimation | compute |
+| rescale | scale |
+| lowpoly | simplify |
+
 The table itself is `FilterPresentation::searchAliases()` (`src/core/filterpresentation.cpp`);
 how the search uses it is in [User Interface](user_interface.md#filter-search).
 
@@ -607,7 +662,8 @@ same shape as *Smooth Vertices by HC Laplacian* and the libigl geodesic pair.
 **Exception — a well-known named result may be a noun phrase.** Where a filter's output
 *is* a conventionally named object, naming the result reads better than naming the
 action: the boolean filters are **`Mesh Union`**, `Mesh Intersection`,
-`Mesh Difference`, `Mesh Symmetric Difference` rather than *Unite Meshes* etc. Use this
+`Mesh Difference`, `Mesh Symmetric Difference` rather than *Unite Meshes* etc., and
+*Mesh CSG Expression* names the result of a CSG expression the same way. Use this
 sparingly — it applies when the noun is the established term of art, not merely when a
 noun is available. Recorded so the names are not "corrected" back to verb-first later.
 

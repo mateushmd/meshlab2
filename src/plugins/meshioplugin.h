@@ -53,9 +53,9 @@ struct MeshIOMaterialTextureRef
 enum class MeshIOAlphaMode { Opaque, Mask, Blend };
 
 // A material: the metallic-roughness model that glTF 2.0 and USD's UsdPreviewSurface share
-// (docs/design/proposals/usd_support.md §6). The view draws the base color, normal, occlusion
-// and roughness; the base color factor, metallic, emissive and alpha are kept and written back,
-// and not drawn yet.
+// (docs/design/data_model.md, "Materials and USD"). The view draws the base color, normal,
+// occlusion, roughness and metallic; the base color factor, emissive and alpha are kept and
+// written back, and not drawn yet.
 struct MeshIOMaterialSlot
 {
     QString name;
@@ -306,6 +306,20 @@ struct MeshIOTextureContext
     QStringList *savedTexturePaths = nullptr;
 };
 
+// What a material's texture reference names when a writer saves it: the asset (ref.assetIndex,
+// else, for a reference that names nothing, fallbackAsset, the material slot's own index, as
+// mesh.textures pairs slots with assets),
+// and the file that holds exactly its image -- empty when no file does, and the asset's pixels
+// are to be written. The one lookup the writers share.
+struct MeshIOTextureSource
+{
+    const MeshIOTextureAsset *asset = nullptr;
+    int assetIndex = -1;
+    QString filePath;
+};
+MeshIOTextureSource textureSourceToSave(const MeshIOMaterialTextureRef &ref, int fallbackAsset,
+    const VCGMesh &mesh, const MeshIOTextureContext *context);
+
 // An image a mesh file carries with the camera that took it, in the coordinates load() gives
 // the mesh: E57 holds a scan's photos this way. Document::loadMesh makes each a raster.
 struct MeshIORaster
@@ -395,7 +409,7 @@ public:
     }
 
     // Whether the format holds a scene: several layers, each with its matrix and label, which
-    // loadScene reads as layers (docs/design/proposals/usd_support.md §5). load() still reads
+    // loadScene reads as layers (docs/design/data_model.md#io-model). load() still reads
     // one mesh, the scene flattened.
     virtual bool holdsScenes(const QString &filename) const
     {

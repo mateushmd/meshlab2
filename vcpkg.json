@@ -51,6 +51,10 @@
         "cgal"
       ]
     },
-    "openvdb"
+    "openvdb",
+    {
+      "name": "opencv4",
+      "default-features": false
+    }
   ]
 }

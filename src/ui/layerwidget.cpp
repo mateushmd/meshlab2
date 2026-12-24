@@ -23,6 +23,7 @@
 #include <QStyle>
 #include <QLineEdit>
 #include <QShortcut>
+#include <QSlider>
 #include <QImageReader>
 #include <QImageWriter>
 #include <QHeaderView>
@@ -114,6 +115,15 @@ QString storedMark(Document::StoredState state)
     case Document::StoredState::NotStored: break;
     }
     return QObject::tr("Not saved");
+}
+
+// The width of the right-hand area a layer row keeps for its storedMark: the widest of them,
+// so that the label does not move when it changes.
+int storedMarkWidth(const QFontMetrics &fm)
+{
+    return std::max({fm.horizontalAdvance(storedMark(Document::StoredState::Stored)),
+                     fm.horizontalAdvance(storedMark(Document::StoredState::Changed)),
+                     fm.horizontalAdvance(storedMark(Document::StoredState::NotStored))});
 }
 
 QString storedTip(Document::StoredState state, const QString &path)
@@ -231,9 +241,7 @@ public:
             QFont statusFont = opt.font;
             statusFont.setBold(false);
             const QFontMetrics fm(statusFont);
-            const int width = std::max({fm.horizontalAdvance(QObject::tr("Saved")),
-                                        fm.horizontalAdvance(QObject::tr("Modified")),
-                                        fm.horizontalAdvance(QObject::tr("Not saved"))});
+            const int width = storedMarkWidth(fm);
             const QRect statusRect(opt.rect.right() - width - 8, opt.rect.top(),
                                    width, opt.rect.height());
             painter->save();
@@ -365,14 +373,11 @@ int selectedVertexCount(const VCGMesh &mesh)
     return count;
 }
 
+// The edges of a polyline and those of a surface, which are bits on its faces.
 int selectedEdgeCount(const VCGMesh &mesh)
 {
-    int count = 0;
-    for (const auto &e : mesh.edge) {
-        if (!e.IsD() && e.IsS())
-            ++count;
-    }
-    return count;
+    using Sel = vcg::tri::UpdateSelection<VCGMesh>;
+    return int(Sel::EdgeCount(mesh) + Sel::FaceEdgeCount(mesh));
 }
 
 // In polygons on a polygon mesh, as its face count is (displayedFaceCount): the framework keeps
@@ -556,8 +561,9 @@ QString meshDataTooltip(const Document::MeshEntry &entry, int faceCount)
     }
     if (entry.mesh.EN() > 0) {
         counts << QObject::tr("E=%1").arg(entry.mesh.EN());
-        selected << QObject::tr("E=%1").arg(selectedEdgeCount(entry.mesh));
     }
+    if (const int edges = selectedEdgeCount(entry.mesh); edges > 0 || entry.mesh.EN() > 0)
+        selected << QObject::tr("E=%1").arg(edges);
     lines << QObject::tr("Counts: %1").arg(counts.join(QLatin1Char(' ')));
     lines << QObject::tr("Selected: %1").arg(selected.join(QLatin1Char(' ')));
     if (!isIdentityTransform(entry.transform))
@@ -1606,8 +1612,11 @@ void LayerWidget::refreshSelectionCounts(int meshIndex)
             QTreeWidgetItem *row = layer->child(c);
             if (row->text(1) == tr("Vert"))
                 row->setText(2, countOrBlank(selectedVertexCount(entry.mesh)));
-            else if (row->text(1) == tr("Edge"))
-                row->setText(2, countOrBlank(selectedEdgeCount(entry.mesh)));
+            else if (row->text(1) == tr("Edge")) {
+                const int edges = selectedEdgeCount(entry.mesh);
+                row->setText(2, countOrBlank(edges));
+                row->setHidden(edges == 0 && entry.mesh.EN() == 0);
+            }
             else if (row->text(1) == tr("Face"))
                 row->setText(2, countOrBlank(selectedFaceCount(entry)));
         }
@@ -1717,6 +1726,67 @@ void LayerWidget::fitColumnsToContents()
             table->setColumnWidth(nameColumn, maxNameWidth);
     }
     m_adjustingColumns = false;
+}
+
+void LayerWidget::setOpacityAccess(std::function<float(CurrentLayerKind, int)> read,
+                                   std::function<void(CurrentLayerKind, int, float)> write)
+{
+    m_opacityRead = std::move(read);
+    m_opacityWrite = std::move(write);
+    scheduleRebuild();
+}
+
+void LayerWidget::addOpacitySlider(QTreeWidget *tree, QTreeWidgetItem *item, CurrentLayerKind kind,
+                                   int index, int rightMargin)
+{
+    if (!m_opacityRead || !m_opacityWrite)
+        return;
+    // The item widget covers the whole row, the name and the check mark included, so it paints
+    // nothing of its own and leaves every press but the slider's to the tree: a QWidget ignores
+    // the mouse events it does not handle, and they go on to its parent, the tree's viewport.
+    // It goes on column 1, not 0: Qt makes an item widget the persistent editor of its cell, and
+    // QAbstractItemView::edit() then gives that cell's clicks to the editor and never to the
+    // delegate, which would leave the check mark dead. A layer row spans its columns, so column
+    // 1's rectangle is the whole row too, and every click on the row resolves to column 0.
+    auto *row = new QWidget(tree);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, rightMargin, 0);
+    layout->addStretch(1);
+    auto *slider = new QSlider(Qt::Horizontal, row);
+    slider->setObjectName(QStringLiteral("layerOpacity"));
+    slider->setRange(0, 100);
+    slider->setPageStep(10);
+    slider->setFixedWidth(64);
+    // Clicking it must not take the keyboard from the tree, whose arrows walk the layers.
+    slider->setFocusPolicy(Qt::NoFocus);
+    slider->setValue(int(std::lround(m_opacityRead(kind, index) * 100.0f)));
+    slider->setToolTip(tr("Opacity of this layer in the active view. Ctrl+wheel in the view sets "
+                          "the current layer's."));
+    connect(slider, &QSlider::valueChanged, this, [this, kind, index](int value) {
+        if (m_opacityWrite)
+            m_opacityWrite(kind, index, float(value) / 100.0f);
+    });
+    layout->addWidget(slider);
+    tree->setItemWidget(item, 1, row);
+}
+
+void LayerWidget::refreshOpacities()
+{
+    if (!m_opacityRead)
+        return;
+    const auto refresh = [this](QTreeWidget *tree, CurrentLayerKind kind, int indexRole) {
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem *item = tree->topLevelItem(i);
+            QWidget *row = tree->itemWidget(item, 1);
+            auto *slider = row ? row->findChild<QSlider *>(QStringLiteral("layerOpacity")) : nullptr;
+            if (!slider)
+                continue;
+            QSignalBlocker blocker(slider);
+            slider->setValue(int(std::lround(m_opacityRead(kind, item->data(0, indexRole).toInt()) * 100.0f)));
+        }
+    };
+    refresh(m_meshTree, CurrentLayerKind::Mesh, kRoleMeshIndex);
+    refresh(m_rasterTree, CurrentLayerKind::Raster, kRoleRasterIndex);
 }
 
 void LayerWidget::rebuild()
@@ -2033,9 +2103,11 @@ void LayerWidget::rebuildTree()
                            | Qt::ItemIsEnabled | Qt::ItemIsEditable);
             item->setCheckState(0, entry.visible ? Qt::Checked : Qt::Unchecked);
             item->setFirstColumnSpanned(true);
+            // Left of the stored-state label, which the delegate paints 8 px from the right.
+            addOpacitySlider(m_meshTree, item, CurrentLayerKind::Mesh, i, storedMarkWidth(fm) + 16);
 
             const QString vertCountText = locale.toString(static_cast<qlonglong>(entry.mesh.VN()));
-            const QString edgeCountText = locale.toString(static_cast<qlonglong>(entry.mesh.EN()));
+            const QString edgeCountText = countOrBlank(entry.mesh.EN());
             const QString faceCountText = locale.toString(static_cast<qlonglong>(faceCount));
             const QString selectedVertText = countOrBlank(selectedVertexCount(entry.mesh));
             const QString selectedEdgeText = countOrBlank(selectedEdgeCount(entry.mesh));
@@ -2050,13 +2122,15 @@ void LayerWidget::rebuildTree()
             vItem->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
             item->addChild(vItem);
             // A row for each kind the layer has, and Vert always: a point cloud shows one
-            // row, a polyline two, a surface Vert and Face (and Edge, if it carries both).
-            if (entry.mesh.EN() > 0) {
+            // row, a polyline two, a surface Vert and Face. A surface stores no edges to
+            // count, so its Edge row shows only while some are selected.
+            if (entry.mesh.EN() > 0 || faceCount > 0) {
                 auto *eItem = new QTreeWidgetItem({edgeCountText, tr("Edge"), selectedEdgeText});
                 eItem->setFlags(eItem->flags() & ~Qt::ItemIsSelectable);
                 eItem->setTextAlignment(0, Qt::AlignRight | Qt::AlignVCenter);
                 eItem->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
                 item->addChild(eItem);
+                eItem->setHidden(entry.mesh.EN() == 0 && selectedEdgeText.isEmpty());
             }
             if (faceCount > 0) {
                 auto *fItem = new QTreeWidgetItem({faceCountText, tr("Face"), selectedFaceText});
@@ -2206,6 +2280,10 @@ void LayerWidget::rebuildTree()
                            | Qt::ItemIsEnabled | Qt::ItemIsEditable);
             item->setCheckState(0, entry.visible ? Qt::Checked : Qt::Unchecked);
             item->setFirstColumnSpanned(true);
+            // Raster rows have no stored-state label, but keep its room so the sliders of the
+            // two trees line up.
+            addOpacitySlider(m_rasterTree, item, CurrentLayerKind::Raster, i,
+                             storedMarkWidth(m_rasterTree->fontMetrics()) + 16);
 
             const RasterPlane *currentPlane = entry.currentPlane();
             const QString sizeText = currentPlane ? rasterSizeText(currentPlane->size) : tr("unknown");

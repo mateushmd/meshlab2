@@ -15,6 +15,7 @@
 #include <QMenu>
 #include <QScrollBar>
 #include <QScrollArea>
+#include <QSlider>
 #include <QTableWidget>
 #include <QTreeWidget>
 #include <QToolButton>
@@ -39,6 +40,7 @@ private slots:
     void selectedCountsFollowEverySelectionChange();
     void countRowsListOnlyTheKindsALayerHas();
     void scalarRowsListEveryNamedScalar();
+    void opacitySlidersReadAndWriteTheActiveViewsOpacity();
 };
 
 namespace {
@@ -646,6 +648,25 @@ void LayerWidgetTests::selectedCountsFollowEverySelectionChange()
     QTest::qWait(50);
     QCOMPARE(row(QStringLiteral("Vert")), QStringLiteral("3/"));
     QCOMPARE(row(QStringLiteral("Face")), QStringLiteral("1/"));
+
+    // The Edge row of a surface shows while some of its edges are selected, and only then.
+    const auto edgeRowHidden = [&] {
+        QTreeWidgetItem *layer = tree->topLevelItem(0);
+        for (int c = 0; c < layer->childCount(); ++c)
+            if (layer->child(c)->text(1) == QStringLiteral("Edge"))
+                return layer->child(c)->isHidden();
+        return false;
+    };
+    QVERIFY(edgeRowHidden());
+    mesh.face[0].SetFaceEdgeS(1);
+    doc.markMeshSelectionChanged(0);
+    QTest::qWait(50);
+    QVERIFY(!edgeRowHidden());
+    QCOMPARE(row(QStringLiteral("Edge")), QStringLiteral("/1"));
+    mesh.face[0].ClearFaceEdgeS(1);
+    doc.markMeshSelectionChanged(0);
+    QTest::qWait(50);
+    QVERIFY(edgeRowHidden());
 }
 
 // No row of zeros: a point cloud is counted in vertices, a polyline in vertices and edges, a
@@ -749,6 +770,94 @@ void LayerWidgetTests::scalarRowsListEveryNamedScalar()
     const QVariantMap params = runs.last().at(2).toMap();
     QCOMPARE(params.value(QStringLiteral("element")).toString(), QStringLiteral("vertex"));
     QCOMPARE(params.value(QStringLiteral("name")).toString(), QStringLiteral("curvature"));
+}
+
+// Every layer row of the tree has an opacity slider over the active view's value, which the main
+// window hands in. The slider covers the row, so a press on the name must still reach the tree.
+void LayerWidgetTests::opacitySlidersReadAndWriteTheActiveViewsOpacity()
+{
+    Document doc;
+    addTinyMesh(doc, QStringLiteral("a"));
+    addTinyMesh(doc, QStringLiteral("b"));
+    QImage photo(4, 4, QImage::Format_RGBA8888);
+    photo.fill(Qt::blue);
+    doc.addRasterImage(photo, QStringLiteral("photo"));
+    doc.setCurrentMeshIndex(1);
+
+    // What a view would hold: one opacity per layer.
+    QHash<QPair<int, int>, float> opacity{{{int(CurrentLayerKind::Mesh), 0}, 1.0f},
+                                          {{int(CurrentLayerKind::Mesh), 1}, 0.4f},
+                                          {{int(CurrentLayerKind::Raster), 0}, 0.75f}};
+    QList<std::tuple<CurrentLayerKind, int, float>> writes;
+    LayerWidget widget(&doc);
+    widget.setOpacityAccess(
+        [&](CurrentLayerKind kind, int index) { return opacity.value({int(kind), index}, 1.0f); },
+        [&](CurrentLayerKind kind, int index, float value) { writes.append({kind, index, value}); });
+    widget.resize(360, 420);
+    widget.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&widget));
+    QTest::qWait(50);
+
+    QTreeWidget *meshTree = nullptr;
+    QTreeWidget *rasterTree = nullptr;
+    for (QTreeWidget *tree : widget.findChildren<QTreeWidget *>())
+        (tree->topLevelItemCount() == 2 ? meshTree : rasterTree) = tree;
+    QVERIFY(meshTree && rasterTree);
+    const auto sliderOf = [](QTreeWidget *tree, int row) {
+        QWidget *w = tree->itemWidget(tree->topLevelItem(row), 1);
+        return w ? w->findChild<QSlider *>(QStringLiteral("layerOpacity")) : nullptr;
+    };
+    QVERIFY(sliderOf(meshTree, 0) && sliderOf(meshTree, 1) && sliderOf(rasterTree, 0));
+    QCOMPARE(sliderOf(meshTree, 0)->value(), 100);
+    QCOMPARE(sliderOf(meshTree, 1)->value(), 40);
+    QCOMPARE(sliderOf(rasterTree, 0)->value(), 75);
+    const QString dir = qEnvironmentVariable("MESHLAB2_GRAB_DIR");
+    if (!dir.isEmpty())
+        widget.grab().save(dir + QStringLiteral("/layerwidget_opacity.png"));
+
+    // Moving a slider writes that layer's opacity, and only that.
+    sliderOf(meshTree, 0)->setValue(30);
+    sliderOf(rasterTree, 0)->setValue(50);
+    QCOMPARE(writes.size(), 2);
+    QCOMPARE(std::get<0>(writes[0]), CurrentLayerKind::Mesh);
+    QCOMPARE(std::get<1>(writes[0]), 0);
+    QCOMPARE(std::get<2>(writes[0]), 0.3f);
+    QCOMPARE(std::get<0>(writes[1]), CurrentLayerKind::Raster);
+    QCOMPARE(std::get<2>(writes[1]), 0.5f);
+
+    // Another view becomes active, or Ctrl+wheel changes a value: the sliders follow, writing
+    // nothing back.
+    opacity[{int(CurrentLayerKind::Mesh), 1}] = 0.9f;
+    widget.refreshOpacities();
+    QCOMPARE(sliderOf(meshTree, 1)->value(), 90);
+    QCOMPARE(writes.size(), 2);
+
+    // The slider sits right of the name, left of the stored-state label; a click on the name
+    // still makes the layer current.
+    const QRect row = meshTree->visualItemRect(meshTree->topLevelItem(0));
+    const QRect sliderRect(sliderOf(meshTree, 0)->mapTo(meshTree->viewport(), QPoint(0, 0)),
+                           sliderOf(meshTree, 0)->size());
+    QVERIFY(sliderRect.left() > row.left() + row.width() / 3);
+    QVERIFY(sliderRect.right() < row.right() - 16);
+    QCOMPARE(doc.currentMeshIndex(), 1);
+    const QPoint onName(row.left() + 60, row.center().y());
+    QCOMPARE(meshTree->viewport()->childAt(onName), meshTree->itemWidget(meshTree->topLevelItem(0), 1));
+    QTest::mouseClick(meshTree->viewport(), Qt::LeftButton, {}, onName);
+    QTest::qWait(50);
+    QCOMPARE(doc.currentMeshIndex(), 0);
+
+    // Nor does the slider's row take the check mark from the delegate: a click on it hides the
+    // layer, and another shows it again. (Put on the layer's own cell, the row would be that
+    // cell's editor, and Qt sends an editor's clicks to the editor, never to the delegate.)
+    const QPoint onCheck(widget.visibilityCheckCenter() - meshTree->frameWidth(),
+                         meshTree->visualItemRect(meshTree->topLevelItem(0)).center().y());
+    QVERIFY(doc.mesh(0).visible);
+    QTest::mouseClick(meshTree->viewport(), Qt::LeftButton, {}, onCheck);
+    QTest::qWait(50);
+    QVERIFY(!doc.mesh(0).visible);
+    QTest::mouseClick(meshTree->viewport(), Qt::LeftButton, {}, onCheck);
+    QTest::qWait(50);
+    QVERIFY(doc.mesh(0).visible);
 }
 
 QTEST_MAIN(LayerWidgetTests)

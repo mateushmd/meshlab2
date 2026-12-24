@@ -10,6 +10,20 @@ if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 15.0)
 endif()
 
+# The presets build this path from $env{VCPKG_ROOT}, which is empty when the variable is not
+# set -- the usual case for an IDE started from the Dock or the Start menu, which does not
+# read the shell's profile. project() would then report a missing "/scripts/..." file followed
+# by errors about Ninja and the compilers, none of which is the cause.
+if (IS_ABSOLUTE "${CMAKE_TOOLCHAIN_FILE}" AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
+    message(FATAL_ERROR
+        "The toolchain file does not exist:\n"
+        "  ${CMAKE_TOOLCHAIN_FILE}\n"
+        "VCPKG_ROOT must name a vcpkg checkout; it is now \"$ENV{VCPKG_ROOT}\".\n"
+        "In a terminal:  export VCPKG_ROOT=/absolute/path/to/vcpkg\n"
+        "In VS Code, set it in a CMakeUserPresets.json: see \"Build from VS Code\" in readme.md.\n"
+        "To build without vcpkg, and without some plugins, use the local-no-vcpkg preset.")
+endif()
+
 project(MeshLab2 LANGUAGES C CXX)
 
 # Core, Plugins and every plugin library depend on each other: Document's constructor
@@ -18,10 +32,15 @@ project(MeshLab2 LANGUAGES C CXX)
 # each static archive once, in command-line order, and leaves symbols undefined. A link
 # group makes it rescan the archives until nothing new resolves. Only the library list is
 # wrapped, so the rest of CMake's link rule stays whatever this CMake version defines.
+# Modules need it as much as executables: a shared object may link with symbols left
+# undefined, so the Python extension built without the group and failed only on import.
 if(UNIX AND NOT APPLE)
-    string(REPLACE "<LINK_LIBRARIES>"
-        "-Wl,--start-group <LINK_LIBRARIES> -Wl,--end-group"
-        CMAKE_CXX_LINK_EXECUTABLE "${CMAKE_CXX_LINK_EXECUTABLE}")
+    foreach(rule CMAKE_CXX_LINK_EXECUTABLE CMAKE_CXX_CREATE_SHARED_MODULE
+                 CMAKE_CXX_CREATE_SHARED_LIBRARY)
+        string(REPLACE "<LINK_LIBRARIES>"
+            "-Wl,--start-group <LINK_LIBRARIES> -Wl,--end-group"
+            ${rule} "${${rule}}")
+    endforeach()
 endif()
 
 # geogram is the first vcpkg dependency that is a shared library (its port
@@ -56,7 +75,7 @@ set(MESHLAB2_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 # Product identity, single source of truth for the macOS bundle (see
 # resources/Info.plist.in) and anywhere else the app names itself.
 # Version follows the MeshLab date scheme (YYYY.MM); CI may override it.
-set(MESHLAB2_VERSION "2026.12" CACHE STRING "Product version, YYYY.MM")
+set(MESHLAB2_VERSION "2026.12.1" CACHE STRING "Product version, YYYY.MM")
 set(MESHLAB2_BUNDLE_NAME "MeshLab")
 # Deliberately distinct from classic MeshLab's com.vcg.meshlab so both can be
 # installed side by side. Changing this invalidates code-signing identity and
@@ -250,6 +269,7 @@ add_library(MeshLab2Core STATIC
     src/core/headlessrendercontext.h src/core/headlessrendercontext.cpp
     src/core/helperprocess.h src/core/helperprocess.cpp
     src/core/memorypressuremonitor.h src/core/memorypressuremonitor.cpp
+    src/core/attributecarry.h src/core/attributecarry.cpp
     src/core/meshscalars.h src/core/meshscalars.cpp
     src/core/filterparam.h src/core/filterparam.cpp
     src/core/filedialogdirectory.h src/core/filedialogdirectory.cpp
@@ -265,6 +285,7 @@ add_library(MeshLab2Core STATIC
     src/plugins/filtercategories.h src/plugins/filtercategories.cpp
     src/core/preferences.h src/core/preferences.cpp
     src/core/processmemoryinfo.h src/core/processmemoryinfo.cpp
+    src/core/pfmwriter.h src/core/pfmwriter.cpp
     src/plugins/filterdescriptorloader.h src/plugins/filterdescriptorloader.cpp
     src/plugins/alignmentlayers.h src/plugins/alignmentlayers.cpp
     src/plugins/selectionscope.h src/plugins/selectionscope.cpp
@@ -376,6 +397,7 @@ qt_add_executable(MeshLab2
     src/ui/filterpluginsinfodialog.h src/ui/filterpluginsinfodialog.cpp
     src/ui/meshsaveoptionsdialog.h src/ui/meshsaveoptionsdialog.cpp
     src/ui/snapshotdialog.h src/ui/snapshotdialog.cpp
+    src/ui/scalarimageviewdialog.h src/ui/scalarimageviewdialog.cpp
     src/ui/updatecheck.h src/ui/updatecheck.cpp
     src/render/renderwidget.h src/render/renderwidget.cpp
     src/render/renderwidget_internal.h
@@ -743,6 +765,13 @@ add_custom_target(fetch_test_datasets
 
 meshlab2_add_test(MeshLab2ColorMapTests SOURCES tests/test_colormap.cpp LIBS MeshLab2Core)
 
+if(TARGET MeshLab2PluginFilterImageComparison)
+    meshlab2_add_test(MeshLab2ImageComparisonTests SOURCES tests/test_imagecomparison.cpp LIBS MeshLab2Plugins)
+    meshlab2_add_test(MeshLab2ScalarImageViewTests
+        SOURCES tests/test_scalarimageview.cpp src/ui/scalarimageviewdialog.cpp src/ui/scalarimageviewdialog.h
+        LIBS MeshLab2Plugins Qt6::Widgets INCLUDES src/ui)
+endif()
+
 if(MESHLAB2_MATH_HELP)
     meshlab2_add_test(MeshLab2MathMarkdownTests
         SOURCES tests/test_mathmarkdown.cpp LIBS MeshLab2MathHelp)
@@ -778,11 +807,13 @@ set_tests_properties(MeshLab2FilterSmokeTests PROPERTIES
 # so it can be compiled straight into the test rather than dragging in the app.
 # The document-coupled editors (the layer pickers) can only be exercised against a
 # real Document, whose constructor registers the built-in plugins -- so this widgets
-# test has to link them even though it never runs a filter.
+# test has to link them even though it never runs a filter. The filter panel built on the form
+# is compiled in too, with the help renderer it uses, to check how it lays a filter out.
 meshlab2_add_test(MeshLab2ParameterFormTests
     SOURCES tests/test_parameterform.cpp
             src/ui/parameterformbuilder.h src/ui/parameterformbuilder.cpp
-    LIBS MeshLab2Plugins MeshLab2Core Qt6::Widgets
+            src/ui/meshfilterpanel.h src/ui/meshfilterpanel.cpp
+    LIBS MeshLab2Plugins MeshLab2Core MeshLab2MathHelp Qt6::Widgets
     INCLUDES src/ui)
 
 # The layer panel only needs Document and Qt Widgets, so it is compiled into its test, which

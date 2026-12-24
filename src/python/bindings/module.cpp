@@ -9,6 +9,8 @@
 #include <QVector3D>
 #include <QMetaType>
 
+#include <algorithm>
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
@@ -156,11 +158,11 @@ NB_MODULE(_meshlab, m)
         .def("import_layers",
              [](MeshSetCore &ms, const std::string &path, const nb::kwargs &options) { ms.importLayers(path, options); },
              nb::arg("path"), nb::arg("options"),
-             "Reads every mesh, point cloud and polyline of a scene file (USD) as a layer of its own,\n"
-             "placed by its matrix and named by its label. Keyword arguments are the format's load\n"
-             "options, as for load_new_mesh.")
+             "Reads every mesh, point cloud and polyline of a scene file (USD, glTF, FBX, PTX, 3MF)\n"
+             "as a layer of its own, placed by its matrix and named by its label. Keyword arguments\n"
+             "are the format's load options, as for load_new_mesh.")
         .def("export_visible_layers", &MeshSetCore::exportVisibleLayers, nb::arg("path"),
-             "Writes the visible layers into one scene file (USD), each with its matrix and label.")
+             "Writes the visible layers into one scene file (USD, 3MF), each with its matrix and label.")
         .def("save_current_mesh_texture", &MeshSetCore::saveCurrentMeshTexture,
              nb::arg("texture_index"), nb::arg("path"))
         .def("raster_number",      &MeshSetCore::rasterCount)
@@ -191,6 +193,28 @@ NB_MODULE(_meshlab, m)
              "bounding box arrives in model units.")
         .def("apply_filter",       &MeshSetCore::applyFilter,
              nb::arg("filter"), nb::arg("params") = nb::dict())
+        // ms.<python_name>(**params) is apply_filter(python_name, params), the form the
+        // application's script export writes. Python consults __getattr__ only once
+        // normal lookup fails, so a bound method always wins over a filter of its name.
+        .def("__getattr__",
+             [](nb::handle self, const std::string &name) -> nb::object {
+                 const auto names = nb::cast<const MeshSetCore &>(self).filterList();
+                 if (std::find(names.begin(), names.end(), name) == names.end())
+                     throw nb::attribute_error(
+                         ("'MeshSet' object has no attribute '" + name + "'").c_str());
+                 return nb::cpp_function([self = nb::borrow(self), name](nb::kwargs params) {
+                     return nb::cast<const MeshSetCore &>(self).applyFilter(name, params);
+                 });
+             },
+             nb::arg("name"))
+        .def("__dir__",
+             [](nb::handle self) {
+                 nb::list out = nb::borrow<nb::list>(
+                     nb::module_::import_("builtins").attr("object").attr("__dir__")(self));
+                 for (const std::string &name : nb::cast<const MeshSetCore &>(self).filterList())
+                     out.append(nb::str(name.c_str()));
+                 return out;
+             })
 #if !defined(PYMESHLAB_STANDALONE)
         .def("render_snapshot",    &MeshSetCore::renderSnapshot,
              nb::arg("render_state_json"), nb::arg("width"), nb::arg("height"))

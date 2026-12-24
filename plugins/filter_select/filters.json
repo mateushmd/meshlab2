@@ -42,7 +42,7 @@
       "name": "Select All",
       "pythonName": "select_all",
       "shortDescription": "Select all the faces, vertices and edges of the current mesh.",
-      "longDescriptionMarkdown": "Select all the faces, vertices and edges of the current mesh. Edges are the real edges of a polyline layer, not the sides of triangles.",
+      "longDescriptionMarkdown": "Select all the faces, vertices and edges of the current mesh. Edges are the edges of a polyline layer and the edges between the faces of a surface; on a polygon mesh the diagonals inside its faces are not edges. On a surface **Select all Edges** starts off, so that a set of edges picked as creases or cuts is not lost to a plain *Select All*.",
       "tags": [
         "selection"
       ],
@@ -68,16 +68,17 @@
         {
           "id": "allEdges",
           "label": "Select all Edges",
-          "help": "If true the filter will select all the edges of a polyline layer.",
+          "help": "If true the filter will select all the edges, of a polyline or of a surface.",
           "group": "main",
           "type": "bool",
-          "default": true
+          "default": "@hasPolylineEdges"
         }
       ],
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {
@@ -88,7 +89,7 @@
       "name": "Select None",
       "pythonName": "select_none",
       "shortDescription": "Clear the current set of selected faces, vertices and edges.",
-      "longDescriptionMarkdown": "Clear the current set of selected faces, vertices and edges. Edges are the real edges of a polyline layer, not the sides of triangles.",
+      "longDescriptionMarkdown": "Clear the current set of selected faces, vertices and edges. Edges are the edges of a polyline layer and the edges between the faces of a surface; on a polygon mesh the diagonals inside its faces are not edges.",
       "tags": [
         "selection"
       ],
@@ -114,7 +115,7 @@
         {
           "id": "allEdges",
           "label": "De-select all Edges",
-          "help": "If true the filter will de-select all the edges of a polyline layer.",
+          "help": "If true the filter will de-select all the edges, of a polyline or of a surface.",
           "group": "main",
           "type": "bool",
           "default": true
@@ -123,7 +124,8 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {
@@ -280,7 +282,7 @@
       "name": "Invert Selection",
       "pythonName": "invert_selection",
       "shortDescription": "Invert the current set of selected faces, vertices and edges.",
-      "longDescriptionMarkdown": "Invert the current set of selected faces, vertices and edges. Edges are the real edges of a polyline layer, not the sides of triangles.",
+      "longDescriptionMarkdown": "Invert the current set of selected faces, vertices and edges. Edges are the edges of a polyline layer and the edges between the faces of a surface; on a polygon mesh the diagonals inside its faces are not edges. Each kind is inverted by default only when some of it is selected.",
       "tags": [
         "selection"
       ],
@@ -306,7 +308,7 @@
         {
           "id": "InvEdges",
           "label": "Invert Edges",
-          "help": "If true the filter will invert the set of selected edges of a polyline layer.",
+          "help": "If true the filter will invert the set of selected edges, of a polyline or of a surface.",
           "group": "main",
           "type": "bool",
           "default": "@hasSelectedEdges"
@@ -315,7 +317,8 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {
@@ -491,7 +494,7 @@
       "name": "Remove Selected Edges",
       "pythonName": "remove_selected_edges",
       "shortDescription": "Delete the selected edges of a polyline, and the vertices they leave unused.",
-      "longDescriptionMarkdown": "Delete the selected polyline edges. An end of a removed edge is deleted too when no remaining edge or face uses it, so cutting a piece out of a polyline leaves no stray points; vertices that were already on their own are kept.\n\nThe sides of triangles are not edges here: a triangle mesh stores none.\n\nSelection tool shortcut, in edge mode: `X`.",
+      "longDescriptionMarkdown": "Delete the selected polyline edges. An end of a removed edge is deleted too when no remaining edge or face uses it, so cutting a piece out of a polyline leaves no stray points; vertices that were already on their own are kept.\n\nOnly the edges of a polyline are deleted. An edge of a surface cannot go without its faces: to open the surface along selected edges use *Cut Along Selected Edges*.\n\nSelection tool shortcut, in edge mode: `X`.",
       "tags": [
         "selection",
         "delete",
@@ -542,7 +545,7 @@
       "name": "Erode Selection",
       "pythonName": "erode_selection",
       "shortDescription": "Shrink the selection by one ring of faces, edges or vertices.",
-      "longDescriptionMarkdown": "Shrink the selection by one ring: only what is completely surrounded by the selection stays.\n\nOn a face selection, a face stays if none of its corners also belongs to an unselected face. On an edge selection, an edge stays if neither of its ends also belongs to an unselected edge, so the open end of a polyline, like the border of a surface, does not shrink. On a vertex selection, a vertex stays if every face and edge around it has all its corners selected. Edges are polyline edges; triangle sides are not reached. Choose which with **Elements**; the default keeps the classic behavior of shrinking the faces and letting the vertex selection follow.\n\nSelection tool shortcut: `-`.",
+      "longDescriptionMarkdown": "Shrink the selection by one ring: only what is completely surrounded by the selection stays.\n\nOn a face selection, a face stays if none of its corners also belongs to an unselected face. On an edge selection, an edge stays if neither of its ends also belongs to an unselected edge, so the open end of a polyline, like the border of a surface, does not shrink. On a vertex selection, a vertex stays if every face and edge around it has all its corners selected. Edges are those of a polyline or of a surface; on a surface every edge around an end counts, so a single line of edges, such as a crease, shrinks to nothing. Choose which with **Elements**; the default keeps the classic behavior of shrinking the faces and letting the vertex selection follow.\n\nSelection tool shortcut: `-`.",
       "tags": [
         "selection",
         "morphology",
@@ -573,7 +576,8 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {
@@ -584,7 +588,7 @@
       "name": "Dilate Selection",
       "pythonName": "dilate_selection",
       "shortDescription": "Grow the selection by one ring of faces, edges or vertices.",
-      "longDescriptionMarkdown": "Grow the selection by one ring: everything that shares a face, an edge or a vertex with it joins in.\n\nOn a face selection, the faces touching a selected face are added. On an edge selection, the edges sharing an end with a selected edge are added. On a vertex selection, the vertices sharing a face or an edge with a selected one are added. Edges are polyline edges; triangle sides are not reached. Choose which with **Elements**; the default keeps the classic behavior of growing the faces and letting the vertex selection follow.\n\nSelection tool shortcut: `+`.",
+      "longDescriptionMarkdown": "Grow the selection by one ring: everything that shares a face, an edge or a vertex with it joins in.\n\nOn a face selection, the faces touching a selected face are added. On an edge selection, the edges sharing an end with a selected edge are added. On a vertex selection, the vertices sharing a face or an edge with a selected one are added. Edges are those of a polyline or of a surface; on a surface every edge around an end joins in, not only the ones that continue the line. Choose which with **Elements**; the default keeps the classic behavior of growing the faces and letting the vertex selection follow.\n\nSelection tool shortcut: `+`.",
       "tags": [
         "selection",
         "morphology",
@@ -615,7 +619,8 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {
@@ -1222,14 +1227,95 @@
       ]
     },
     {
+      "id": "select_edges_by_shortest_path",
+      "categories": [
+        "Selection/by Topology"
+      ],
+      "name": "Select Edges by Shortest Path",
+      "pythonName": "select_edges_by_shortest_path",
+      "shortDescription": "Select the shortest chain of surface edges between two points.",
+      "longDescriptionMarkdown": "Selects a connected line of mesh edges from one point of a surface to another: the shortest one that follows the edges. Each point stands for its closest vertex. Run it again from the last point with *Add* to continue the line, and with *Subtract* to take a stretch back.\n\nUse it to place a cut: the selected edges are what *Cut Along Selected Edges*, *Create Polyline from Selected Edges* and *Parametrize by Rigid Unfolding* read. Each edge is selected for all the faces that share it. On a polygon mesh the path follows the sides of the polygons and never their internal diagonals.\n\nThe path follows edges, so it zigzags where the straight line would cross faces, and it takes no account of creases: to follow a sharp edge, give points along it. To get the path as a new layer instead of a selection, use *Create Polyline from Geodesic Path*.\n\nThe filter fails, and the selection stays as it was, when both points are closest to the same vertex or no chain of edges joins them. The vertex scalar is left as it was.",
+      "tags": [
+        "selection",
+        "path",
+        "shortest path",
+        "seam",
+        "cut",
+        "geodesic"
+      ],
+      "inputDomain": "SingleMesh",
+      "outputDomain": "ModifyCurrentMesh",
+      "inputRequirements": {
+        "requireFaces": true
+      },
+      "inputPrepare": [
+        "VF",
+        "VMark"
+      ],
+      "outputModifies": [
+        "FES",
+        "ES"
+      ],
+      "parameters": [
+        {
+          "id": "startPoint",
+          "label": "Start Point",
+          "help": "Where the path starts, in the layer's coordinates; its closest vertex is used.",
+          "group": "main",
+          "type": "point3f",
+          "point3fRole": "point",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "id": "endPoint",
+          "label": "End Point",
+          "help": "Where the path ends, in the layer's coordinates; its closest vertex is used.",
+          "group": "main",
+          "type": "point3f",
+          "point3fRole": "point",
+          "default": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        {
+          "id": "mode",
+          "label": "Composition",
+          "help": "Make the path the whole edge selection, add it to the selected edges, or subtract it from them.",
+          "group": "main",
+          "type": "enum",
+          "default": "replace",
+          "enumOptions": [
+            {
+              "id": "replace",
+              "label": "Replace"
+            },
+            {
+              "id": "add",
+              "label": "Add"
+            },
+            {
+              "id": "subtract",
+              "label": "Subtract"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "select_by_screen_polygon",
       "categories": [
         "Selection/by Visibility"
       ],
       "name": "Select by Screen Polygon",
       "pythonName": "select_by_screen_polygon",
-      "shortDescription": "Select vertices or faces whose screen projection falls inside a polygon.",
-      "longDescriptionMarkdown": "Screen-space lasso selection. Given a camera and a polygon in normalized viewport coordinates (origin bottom-left, y up, range 0..1), selects the vertices, face centroids or edge midpoints of the current mesh that project inside it. Edges are the edges of a polyline layer, selected in the 3D view; a triangle mesh stores no edges, so its sides are not selectable. The polygon is a list of at least three points, closed implicitly, and is tested with the even-odd rule, so a lasso that crosses itself leaves the doubly-enclosed part out. This is the filter committed by the interactive selection tool's polygon mode (**P**), and is equally usable from scripting.\n\nEverything else -- *Composition*, *Touching*, *Visible faces only*, *Expand to* -- is as in *Select by Screen Rectangle*.",
+      "shortDescription": "Select vertices, faces or edges whose screen projection falls inside a polygon.",
+      "longDescriptionMarkdown": "Screen-space lasso selection. Given a camera and a polygon in normalized viewport coordinates (origin bottom-left, y up, range 0..1), selects the vertices, face centroids or edge midpoints of the current mesh that project inside it. Edges are the edges of a polyline layer or of a surface. An edge of a surface is selected for all the faces that share it, ready for *Cut Along Selected Edges*, *Create Polyline from Selected Edges* or *Parametrize by Rigid Unfolding*; in the UV view, picking one side of a seam picks the edge. A polyline has no UVs, so its edges are selected in the 3D view only. The polygon is a list of at least three points, closed implicitly, and is tested with the even-odd rule, so a lasso that crosses itself leaves the doubly-enclosed part out. This is the filter committed by the interactive selection tool's polygon mode (**P**), and is equally usable from scripting.\n\nEverything else -- *Composition*, *Touching*, *Visible faces only*, *Expand to* -- is as in *Select by Screen Rectangle*.",
       "tags": [
         "selection"
       ],
@@ -1304,7 +1390,7 @@
         {
           "id": "element",
           "label": "Elements",
-          "help": "Whether to select vertices, faces (by centroid) or the edges of a polyline layer (by midpoint).",
+          "help": "Whether to select vertices, faces (by centroid) or edges, of a polyline or of a surface (by midpoint).",
           "group": "main",
           "type": "enum",
           "default": "face",
@@ -1387,7 +1473,163 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
+      ]
+    },
+    {
+      "id": "select_by_screen_point",
+      "categories": [
+        "Selection/by Visibility"
+      ],
+      "name": "Select by Screen Point",
+      "pythonName": "select_by_screen_point",
+      "shortDescription": "Select or deselect the one vertex, face or edge under a point of the view.",
+      "longDescriptionMarkdown": "Selects a single element by where it is seen. Given a camera and a point in normalized viewport coordinates (origin bottom-left, y up, range 0..1), it takes the face nearest to the viewer under that point, or, of that face, the corner or the side nearest to the point on screen. What lies behind the face is never taken.\n\nWhere no face covers the point -- on a point cloud, a polyline, or just outside the outline of a surface -- it takes the nearest vertex or edge within **Tolerance**, preferring those in front. If there is none the filter fails and the selection stays as it was.\n\nBy default the element is toggled: selected if it was not, deselected if it was. The other elements keep their state, except with *Replace*. An edge of a surface changes for all the faces that share it, and in the UV view a click on one side of a seam changes the edge on both. On a polygon mesh the whole polygon is taken, and its internal diagonals are not edges.\n\nThis is the filter committed by a click with the interactive selection tool, and is equally usable from scripting. To take everything in an area use *Select by Screen Rectangle* or *Select by Screen Polygon*.",
+      "tags": [
+        "selection",
+        "pick",
+        "click",
+        "toggle"
+      ],
+      "inputDomain": "SingleMesh",
+      "outputDomain": "ModifyCurrentMesh",
+      "parameters": [
+        {
+          "id": "camera_state",
+          "label": "Camera",
+          "help": "Camera state (MeshLab.CameraState JSON) defining the projection.",
+          "group": "main",
+          "type": "camerastate"
+        },
+        {
+          "id": "aspect",
+          "label": "Aspect ratio",
+          "help": "Viewport width/height used to build the projection.",
+          "group": "main",
+          "type": "double",
+          "default": 1.0
+        },
+        {
+          "id": "space",
+          "label": "Projection space",
+          "help": "Whether the point is in the 3D view or the UV/parametrization view.",
+          "group": "main",
+          "type": "enum",
+          "default": "view3d",
+          "enumOptions": [
+            {
+              "id": "view3d",
+              "label": "3D view"
+            },
+            {
+              "id": "uv",
+              "label": "UV / parametrization"
+            }
+          ]
+        },
+        {
+          "id": "uv_pan_x",
+          "label": "UV pan X",
+          "help": "UV-view pan (X), used when space = uv.",
+          "group": "main",
+          "type": "double",
+          "default": 0.5
+        },
+        {
+          "id": "uv_pan_y",
+          "label": "UV pan Y",
+          "help": "UV-view pan (Y), used when space = uv.",
+          "group": "main",
+          "type": "double",
+          "default": 0.5
+        },
+        {
+          "id": "uv_zoom",
+          "label": "UV zoom",
+          "help": "UV-view zoom, used when space = uv.",
+          "group": "main",
+          "type": "double",
+          "default": 1.0
+        },
+        {
+          "id": "screen_x",
+          "label": "Screen X",
+          "help": "Horizontal position of the point, normalized [0..1] from the left edge.",
+          "group": "main",
+          "type": "double",
+          "default": 0.5
+        },
+        {
+          "id": "screen_y",
+          "label": "Screen Y",
+          "help": "Vertical position of the point, normalized [0..1] from the bottom edge.",
+          "group": "main",
+          "type": "double",
+          "default": 0.5
+        },
+        {
+          "id": "element",
+          "label": "Elements",
+          "help": "Whether to select a vertex, a face or an edge, of a polyline or of a surface.",
+          "group": "main",
+          "type": "enum",
+          "default": "face",
+          "enumOptions": [
+            {
+              "id": "vertex",
+              "label": "Vertices"
+            },
+            {
+              "id": "face",
+              "label": "Faces"
+            },
+            {
+              "id": "edge",
+              "label": "Edges"
+            }
+          ]
+        },
+        {
+          "id": "mode",
+          "label": "Composition",
+          "help": "Toggle the element, make it the whole selection of its kind, add it, or subtract it.",
+          "group": "main",
+          "type": "enum",
+          "default": "toggle",
+          "enumOptions": [
+            {
+              "id": "toggle",
+              "label": "Toggle"
+            },
+            {
+              "id": "replace",
+              "label": "Replace"
+            },
+            {
+              "id": "add",
+              "label": "Add"
+            },
+            {
+              "id": "subtract",
+              "label": "Subtract"
+            }
+          ]
+        },
+        {
+          "id": "tolerance",
+          "label": "Tolerance",
+          "help": "How far from the point a vertex or an edge may be seen, as a fraction of the height of the view, where no face covers it. The default is 10 pixels in a view 1000 pixels high.",
+          "group": "main",
+          "type": "double",
+          "default": 0.01
+        }
+      ],
+      "outputModifies": [
+        "VS",
+        "FS",
+        "ES",
+        "FES"
       ]
     },
     {
@@ -1397,8 +1639,8 @@
       ],
       "name": "Select by Screen Rectangle",
       "pythonName": "select_by_screen_rectangle",
-      "shortDescription": "Select vertices or faces whose screen projection falls inside a rectangle.",
-      "longDescriptionMarkdown": "Screen-space rubber-band selection. Given a camera and a rectangle in normalized viewport coordinates (origin bottom-left, y up, range 0..1), selects the vertices, face centroids or edge midpoints of the current mesh that project inside the rectangle. With *Touching*, a face or edge is selected when any part of it projects inside, not only its centroid or midpoint. Edges are the edges of a polyline layer, selected in the 3D view; a triangle mesh stores no edges, so its sides are not selectable. This is the filter committed by the interactive rubber-band tool, and is equally usable from scripting.\n\n*Expand to* is what the rubber-band tool's **C** (connected components) and **T** (UV islands) modifiers set: the rectangle only has to graze a piece for all of it to be selected.",
+      "shortDescription": "Select vertices, faces or edges whose screen projection falls inside a rectangle.",
+      "longDescriptionMarkdown": "Screen-space rubber-band selection. Given a camera and a rectangle in normalized viewport coordinates (origin bottom-left, y up, range 0..1), selects the vertices, face centroids or edge midpoints of the current mesh that project inside the rectangle. With *Touching*, a face or edge is selected when any part of it projects inside, not only its centroid or midpoint. Edges are the edges of a polyline layer or of a surface. An edge of a surface is selected for all the faces that share it, ready for *Cut Along Selected Edges*, *Create Polyline from Selected Edges* or *Parametrize by Rigid Unfolding*; in the UV view, picking one side of a seam picks the edge. A polyline has no UVs, so its edges are selected in the 3D view only. This is the filter committed by the interactive rubber-band tool, and is equally usable from scripting.\n\n*Expand to* is what the rubber-band tool's **C** (connected components) and **T** (UV islands) modifiers set: the rectangle only has to graze a piece for all of it to be selected.",
       "tags": [
         "selection"
       ],
@@ -1497,7 +1739,7 @@
         {
           "id": "element",
           "label": "Elements",
-          "help": "Whether to select vertices, faces (by centroid) or the edges of a polyline layer (by midpoint).",
+          "help": "Whether to select vertices, faces (by centroid) or edges, of a polyline or of a surface (by midpoint).",
           "group": "main",
           "type": "enum",
           "default": "face",
@@ -1580,7 +1822,8 @@
       "outputModifies": [
         "VS",
         "FS",
-        "ES"
+        "ES",
+        "FES"
       ]
     },
     {

@@ -2,6 +2,7 @@
 
 #include "selectionscope.h"
 
+#include <QImage>
 #include <QMap>
 #include <QMetaType>
 #include <QVariant>
@@ -9,6 +10,7 @@
 #include <QStringList>
 #include <QVector>
 #include <vector>
+#include <memory>
 
 class Document;
 
@@ -321,6 +323,15 @@ struct MeshFilterDescriptor
     // WT=wedge texcoords  TX=texture images  TM=per-mesh transform matrix
     QStringList outputModifies;
 
+    // Attributes of the current mesh the filter removes (`outputDrops` in filters.json): the
+    // ones it cannot carry through a change of connectivity. Same codes as outputModifies, from
+    // VC VQ VT VA VS FC FQ FA FS WT, never one it also declares there. The framework applies
+    // them after a successful run -- flag cleared, optional storage disabled, stored scalars
+    // removed, selection cleared -- so the declaration and the layer cannot disagree. Every
+    // attribute in neither list is kept on surviving elements and carried onto new ones.
+    // See docs/design/adding_a_filter.md, "Declare outputModifies accurately".
+    QStringList outputDrops;
+
     // What the scalars this filter writes are called (`scalarOutputs` in filters.json), keyed
     // "vertex", "face", "edge" to match VQ, FQ and EQ above. The framework stores the scalar
     // the run replaced under its own name and gives the new one this. A kind the filter writes
@@ -440,6 +451,21 @@ struct MeshFilterVisibilitySet
     QVector<int> meshIndices;
 };
 
+// An ephemeral, image-space scalar result for visual inspection. It travels with the
+// filter result, not the document or Python output, and keeps full float precision.
+// The two images and 8-bit validity mask have the same size; values are row-major.
+struct MeshFilterScalarImagePreview
+{
+    QImage reference;
+    QImage test;
+    QImage validMask;
+    std::vector<float> values;
+    QString referenceName;
+    QString testName;
+    QString valueName;
+    QVariantMap summary;
+};
+
 struct MeshFilterRunResult
 {
     bool success = false;
@@ -470,6 +496,7 @@ struct MeshFilterRunResult
     // untranslated, like layer names.
     QVector<MeshFilterVisibilitySet> visibilitySets;
     QVariantMap outputValues;
+    std::shared_ptr<const MeshFilterScalarImagePreview> scalarImagePreview;
     // A camera for the 3D view (a MeshLab.CameraState document, ViewTrackball::cameraStateJson):
     // the application moves the current view there, animated. Nothing else reads it, so a
     // filter that wants a script to have the camera puts it in outputValues as well.

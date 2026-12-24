@@ -1449,7 +1449,9 @@
         "measure",
         "unit",
         "real size",
-        "photogrammetry"
+        "photogrammetry",
+        "scale bar",
+        "scalebar"
       ],
       "inputDomain": "WholeDocument",
       "outputDomain": "ModifyCurrentMesh",
@@ -2381,7 +2383,7 @@
       "name": "Subdivide by Catmull-Clark",
       "pythonName": "subdivide_by_catmull_clark",
       "shortDescription": "Apply Catmull-Clark subdivision.",
-      "longDescriptionMarkdown": "Apply a number of iteration of the classical Catmull-Clark Subdivision Surfaces. If the mesh is triangle based (no <a href='https://stackoverflow.com/questions/59392193'>faux edges</a>) it generates a quad mesh, otherwise it honores it the faux-edge bits",
+      "longDescriptionMarkdown": "Apply a number of iteration of the classical Catmull-Clark Subdivision Surfaces. If the mesh is triangle based (no <a href='https://stackoverflow.com/questions/59392193'>faux edges</a>) it generates a quad mesh, otherwise it honores it the faux-edge bits Colors, scalars (the current one and the stored ones) and texture coordinates are carried onto the result from the closest point of the surface it replaces; selection is cleared.",
       "tags": [
         "meshing"
       ],
@@ -2445,7 +2447,7 @@
       "name": "Subdivide by Doo-Sabin",
       "pythonName": "subdivide_by_doo_sabin",
       "shortDescription": "Apply Doo-Sabin subdivision.",
-      "longDescriptionMarkdown": "Apply the DooSabin Subdivision Surfaces. It is a Dual approximating refinement scheme that creates a new face for each vertex, edge and face. On a pure quad mesh it will add non quad face for each extraordinarhy vertex in the mesh (e.g. in a cube it will add a triangular face for each corner. On the other hand after a refinement step all the vertices will have degree 4.",
+      "longDescriptionMarkdown": "Apply the DooSabin Subdivision Surfaces. It is a Dual approximating refinement scheme that creates a new face for each vertex, edge and face. On a pure quad mesh it will add non quad face for each extraordinarhy vertex in the mesh (e.g. in a cube it will add a triangular face for each corner. On the other hand after a refinement step all the vertices will have degree 4.\n\nColors, scalars (the current one and the stored ones) and texture coordinates are carried onto the result from the closest point of the surface it replaces; selection is cleared.",
       "tags": [
         "meshing"
       ],
@@ -2549,7 +2551,7 @@
       "name": "Convert to Quads by Triangle Pairing",
       "pythonName": "convert_to_quads_by_triangle_pairing",
       "shortDescription": "Pair triangles into quads.",
-      "longDescriptionMarkdown": "Converts a triangle mesh into a quad mesh by merging pairs of adjacent triangles.\n\nPairs are chosen by **quad quality** -- how close to a square the merged pair would be -- so the diagonals that were introduced when a quad mesh was triangulated are the ones removed again. Triangles that no good partner leaves over are then resolved by edge flipping, which can reach a pure quad mesh at the cost of some quality; if any remain unpaired the result is quad dominant and the filter says so.\n\nAn odd triangle count cannot become pure quads, so one triangle is split first to make the count even.",
+      "longDescriptionMarkdown": "Converts a triangle mesh into a quad mesh by merging pairs of adjacent triangles.\n\nPairs are chosen by **quad quality** -- how close to a square the merged pair would be -- so the diagonals that were introduced when a quad mesh was triangulated are the ones removed again. Triangles that no good partner leaves over are then resolved by edge flipping, which can reach a pure quad mesh at the cost of some quality; if any remain unpaired the result is quad dominant and the filter says so.\n\nAn odd triangle count cannot become pure quads, so one triangle is split first to make the count even.\n\n**Minimum quad quality** leaves badly shaped pairs as triangles: any quad scoring below it is split back along its diagonal after pairing, trading a pure quad result for better-shaped quads.",
       "tags": [
         "meshing"
       ],
@@ -2558,7 +2560,19 @@
       "inputRequirements": {
         "requireFaces": true
       },
-      "parameters": [],
+      "parameters": [
+        {
+          "id": "minQuadQuality",
+          "label": "Minimum quad quality",
+          "help": "Quads whose quality is below this are left as two triangles. Quality is the mean over the four corners of 1 - |cos(angle)|: 1 for a square or any rectangle, 0.5 for a 60/120 degree rhombus, 0 for a degenerate quad. It measures angles only, so a long thin rectangle still scores 1. 0 keeps every pair, which gives a pure quad mesh whenever one is reachable.",
+          "group": "main",
+          "type": "double",
+          "default": 0.0,
+          "min": 0.0,
+          "max": 1.0,
+          "decimals": 3
+        }
+      ],
       "outputModifies": [
         "FP"
       ],
@@ -2664,8 +2678,8 @@
       "categories": ["Geometry/Smoothing"],
       "name": "Smooth Polyline on Surface",
       "pythonName": "smooth_polyline_on_surface",
-      "shortDescription": "Smooth the current polyline while keeping it on a surface layer, so each strand tends to a geodesic.",
-      "longDescriptionMarkdown": "Smooth a polyline lying on a surface without letting it leave the surface: at every iteration each free vertex moves towards the average of its neighbours and is then pulled back onto the surface. The polyline is resampled as it goes, adding vertices where it strays from the surface and removing them where it is flat. At the end it is traced on the surface: straight inside every face, its only vertices are the control points and the points where it crosses the surface edges, exactly on them.\n\nThe curve is read as **control points** joined by **strands**. Control points are only projected; each strand between them shortens towards a geodesic of the surface, staying in its own homotopy class: a helix around a cylinder with fixed ends stays a helix. By default the control points are the ends of the polyline and its junctions; *Selected vertices* uses the vertex selection of the polyline. Afterwards the control points are the selected vertices of the polyline.\n\nWith *None* no vertex is fixed. A closed polyline then shortens towards a closed geodesic: a loop around the tube of a torus becomes the circle around it. An open polyline also shortens from its ends at every iteration, and a loop that can be contracted on the surface keeps contracting; if nothing is left, the filter says so.\n\nThe surface layer is not changed. The polyline must lie close to it and must not cross a hole of it; it can then be embedded with *Embed Polyline in Surface*.",
+      "shortDescription": "Smooth the current polyline while keeping it on a surface layer: each strand tends to a geodesic, or the whole curve turns smoothly through its control points.",
+      "longDescriptionMarkdown": "Smooth a polyline lying on a surface without letting it leave the surface: at every iteration each free vertex moves (towards the average of its neighbours, or by a bending step, depending on *Curve*) and is then pulled back onto the surface. The polyline is resampled as it goes, adding vertices where it strays from the surface. At the end it is traced on the surface: straight inside every face, its only vertices are the control points and the points where it crosses the surface edges, exactly on them.\n\nThe curve is read as **control points** joined by **strands**. Control points are only projected; what happens between them depends on *Curve*:\n\n- *Geodesic strands* (the default): each strand shortens towards a geodesic of the surface, staying in its own homotopy class: a helix around a cylinder with fixed ends stays a helix. Where two strands meet at a control point the curve keeps a corner. Vertices are also removed where the polyline is flat.\n- *Smooth through control points*: the curve minimizes its bending, the sum of its squared second differences, centered on the control points too, so it turns smoothly through them like an interpolating spline instead of making a corner (unless a control point is marked as a corner, below). A strand is then no longer a geodesic, and the curve can grow a little longer. The curve is kept sampled at least every hundredth of the surface's bounding-box diagonal, since it can only bend at its vertices, and its final trace on the surface bends only where it crosses an edge: on a coarsely tessellated surface the turn is spread over fewer, larger steps. Each iteration is an implicit step (one sparse solve) followed by the projection, kept only if the bending did not grow; about 20 to 30 iterations reach the result at any sampling, and it stops early once nothing improves. *Smoothing* and *Projection* do not apply: every iteration projects fully. The ends of an open polyline leave straight, and branches at a junction may still meet at an angle.\n\nBy default the control points are the ends of the polyline and its junctions; *Selected vertices* uses the vertex selection of the polyline. *From the control_point scalar* reads a vertex scalar named `control_point`, current or stored: 0 for an ordinary vertex, 1 for a corner, 2 for a smooth control point. With *Smooth through control points* the curve then turns freely at a corner and bends through a smooth point, and a strand between two corners (or a corner and an end or junction of the polyline) becomes a geodesic, as with *Geodesic strands*; with every control point a corner the two modes agree. *Geodesic strands* treats every control point as a corner. The filter writes the scalar back where it found it, 0 on the vertices it added, so it still marks the same control points afterwards. Afterwards the control points are also the selected vertices of the polyline.\n\nWith *None* no vertex is fixed. With *Geodesic strands* a closed polyline then shortens towards a closed geodesic: a loop around the tube of a torus becomes the circle around it. An open polyline also shortens from its ends at every iteration, and a loop that can be contracted on the surface keeps contracting; if nothing is left, the filter says so.\n\nThe surface layer is not changed. The polyline must lie close to it and must not cross a hole of it; it can then be embedded with *Embed Polyline in Surface*.",
       "tags": ["polyline", "curve", "geodesic", "smoothing", "projection"],
       "inputDomain": "SingleMesh",
       "outputDomain": "ModifyCurrentMesh",
@@ -2674,7 +2688,8 @@
         "requireEdges": true
       },
       "inputPrepare": ["VE"],
-      "outputModifies": ["VG", "VN", "VS"],
+      "outputModifies": ["VG", "VN", "VS", "VQ", "VA"],
+      "scalarOutputs": { "vertex": "@current" },
       "parameters": [
         {
           "id": "surface",
@@ -2687,20 +2702,33 @@
           "meshPrepare": ["FF", "FMark", "FNorm"]
         },
         {
+          "id": "curve",
+          "label": "Curve",
+          "help": "What the smoothing makes of the curve between its control points.",
+          "group": "main",
+          "type": "enum",
+          "default": "geodesic",
+          "enumOptions": [
+            {"id": "geodesic", "label": "Geodesic strands", "help": "Each strand between control points shortens towards a geodesic; the curve keeps a corner at a control point where two strands meet."},
+            {"id": "smooth", "label": "Smooth through control points", "help": "The curve minimizes its bending and turns smoothly through the control points, like an interpolating spline; strands are no longer geodesics."}
+          ]
+        },
+        {
           "id": "iterations",
           "label": "Iterations",
-          "help": "Number of smoothing iterations.",
+          "help": "Number of smoothing iterations. With Smooth through control points about 20 to 30 reach the result, and it stops early once nothing improves.",
           "group": "main",
           "type": "int",
-          "default": 10,
+          "default": 30,
           "min": 1,
           "max": 1000
         },
         {
           "id": "smoothWeight",
           "label": "Smoothing",
-          "help": "How far each iteration moves a vertex towards the average of its neighbours, from 0 (not at all) to 1 (all the way).",
+          "help": "How far each iteration moves a vertex towards the average of its neighbours, from 0 (not at all) to 1 (all the way). Geodesic strands only.",
           "group": "main",
+          "enabledWhen": "curve=geodesic",
           "type": "double",
           "default": 0.5,
           "min": 0.0,
@@ -2710,8 +2738,9 @@
         {
           "id": "projectWeight",
           "label": "Projection",
-          "help": "How far each iteration pulls a vertex back onto the surface, from 0 to 1. The last iteration always projects fully.",
+          "help": "How far each iteration pulls a vertex back onto the surface, from 0 to 1. The last iteration always projects fully. Geodesic strands only: smooth curves project fully at every iteration.",
           "group": "main",
+          "enabledWhen": "curve=geodesic",
           "type": "double",
           "default": 0.5,
           "min": 0.0,
@@ -2728,6 +2757,7 @@
           "enumOptions": [
             {"id": "ends_and_nodes", "label": "Ends and junctions", "help": "The polyline's ends and the vertices where three or more of its edges meet."},
             {"id": "selected", "label": "Selected vertices", "help": "The selected vertices of the polyline."},
+            {"id": "scalar", "label": "From the control_point scalar", "help": "The vertices whose vertex scalar control_point is 1 (a corner) or 2 (smooth); 0 marks the others. With Smooth through control points the curve turns at a corner and passes smoothly through a smooth one."},
             {"id": "none", "label": "None", "help": "No vertex is fixed, ends and junctions included: an open polyline shortens from its ends at every iteration, and a closed one contracts."}
           ]
         }

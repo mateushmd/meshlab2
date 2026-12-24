@@ -99,7 +99,7 @@ QString passButtonToolTip(RenderPass pass)
         what = QObject::tr("show the scalar distribution of the current layer beside the view");
         break;
     case RenderPass::ClipPlane:
-        what = QObject::tr("cut the whole view\nCtrl+wheel to slide it, Alt+drag to tip it");
+        what = QObject::tr("cut the whole view\nCtrl+Shift+wheel to slide it, Alt+drag to tip it");
         break;
     default:
         what = QObject::tr("show on the current layer");
@@ -999,13 +999,13 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillMaterialCombo->addItem(tr("PBR"), static_cast<int>(FillMaterial::Pbr));
     fillForm->addRow(tr("Material"), m_fillMaterialCombo);
     m_fillBackLightingCombo = new QComboBox(fillPage);
-    m_fillBackLightingCombo->addItem(tr("Single"), static_cast<int>(FillBackLighting::Single));
-    m_fillBackLightingCombo->addItem(tr("Double"), static_cast<int>(FillBackLighting::Double));
+    m_fillBackLightingCombo->addItem(tr("Dimmed"), static_cast<int>(FillBackLighting::Dimmed));
+    m_fillBackLightingCombo->addItem(tr("Same"), static_cast<int>(FillBackLighting::Same));
     m_fillBackLightingCombo->addItem(tr("Fancy"), static_cast<int>(FillBackLighting::Fancy));
     m_fillBackLightingCombo->setToolTip(
-        tr("How the back of a surface is lit. Single: only by the light, so what faces away from "
-           "it is dark. Double: by the light and one opposite to it. Fancy: the same in two tones, "
-           "bluish and pinkish, so the side a surface shows can be read from its colour."));
+        tr("How the back of a surface is lit. Dimmed: at half the intensity of the front. Same: "
+           "as the front. Fancy: as the front, in two tones, bluish and pinkish, so the side a "
+           "surface shows can be read from its colour."));
     m_fillColorButton = makeColorButton(fillPage);
     m_fillColorSourceCombo = new QComboBox(fillPage);
     m_fillColorSourceCombo->addItem(tr("Constant"), static_cast<int>(FillColorSource::Constant));
@@ -1034,7 +1034,8 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     m_fillOpacitySpin->setDecimals(2);
     m_fillOpacitySpin->setValue(m_meshSettings.fillOpacity);
     m_fillOpacitySpin->setToolTip(
-        tr("Below 1 the surface shows what is behind it: other layers, and its own hidden parts."));
+        tr("Below 1 the surface shows what is behind it: other layers, and its own hidden parts. "
+           "Ctrl+wheel in the view and the slider of the layer's row set it too."));
     m_fillTransparencyCombo = new QComboBox(fillPage);
     m_fillTransparencyCombo->addItem(tr("Blend"), static_cast<int>(FillTransparency::Blend));
     m_fillTransparencyCombo->addItem(tr("Additive"), static_cast<int>(FillTransparency::Additive));
@@ -1199,6 +1200,14 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
     selectionForm->addRow(
         tr("Vertices"),
         makeCenteredFieldContainer(m_selectionShowVerticesCheck, selectionPage));
+    m_selectionPointSizeSpin = new QDoubleSpinBox(selectionPage);
+    m_selectionPointSizeSpin->setRange(1.0, 32.0);
+    m_selectionPointSizeSpin->setSingleStep(1.0);
+    m_selectionPointSizeSpin->setDecimals(1);
+    m_selectionPointSizeSpin->setSuffix(tr(" px"));
+    m_selectionPointSizeSpin->setValue(m_meshSettings.selectionPointSize);
+    m_selectionPointSizeSpin->setToolTip(tr("Size of the squares that mark selected vertices"));
+    selectionForm->addRow(tr("Vertex size"), m_selectionPointSizeSpin);
     selectionForm->addRow(
         tr("Edges"),
         makeCenteredFieldContainer(m_selectionShowEdgesCheck, selectionPage));
@@ -1995,6 +2004,7 @@ RenderOverlayPanel::RenderOverlayPanel(QWidget *parent)
         this,
         [this](int) { syncFillPbrUiState(); });
     bindMeshCheckBox(m_selectionShowVerticesCheck, &PerMeshRenderSettings::showSelectionVertices);
+    bindMeshFloatSpin(m_selectionPointSizeSpin, &PerMeshRenderSettings::selectionPointSize);
     bindMeshCheckBox(m_selectionShowFacesCheck, &PerMeshRenderSettings::showSelectionFaces);
     bindMeshCheckBox(m_selectionShowEdgesCheck, &PerMeshRenderSettings::showSelectionEdges);
     bindGlobalCheckBox(m_uvShowReferenceFrameCheck, &GlobalRenderSettings::uvShowReferenceFrame);
@@ -2500,6 +2510,10 @@ void RenderOverlayPanel::setMeshSettings(const PerMeshRenderSettings &settings)
     if (m_pointSizeSpin) {
         QSignalBlocker blocker(m_pointSizeSpin);
         m_pointSizeSpin->setValue(m_meshSettings.pointSize);
+    }
+    if (m_selectionPointSizeSpin) {
+        QSignalBlocker blocker(m_selectionPointSizeSpin);
+        m_selectionPointSizeSpin->setValue(m_meshSettings.selectionPointSize);
     }
     if (m_edgeSizeSpin) {
         QSignalBlocker blocker(m_edgeSizeSpin);
