@@ -21,6 +21,10 @@ if (NOT TARGET OpenVDB::openvdb)
     message(FATAL_ERROR "filter_openvdb requires OpenVDB, or configure with -DMESHLAB2_PLUGIN_FILTER_OPENVDB=OFF.")
 endif()
 
+# A static OpenVDB leaves its private dependencies to the consumer: FindOpenVDB looks
+# Blosc up but does not put it on the target's link interface.
+find_package(blosc CONFIG REQUIRED)
+
 add_library(MeshLab2PluginFilterOpenVDB STATIC
     openvdbfilterplugin.h
     openvdbfilterplugin.cpp
@@ -38,6 +42,7 @@ target_link_libraries(MeshLab2PluginFilterOpenVDB
         MeshLab2Core
         Qt6::Core
         OpenVDB::openvdb
+        $<IF:$<TARGET_EXISTS:blosc_static>,blosc_static,blosc_shared>
 )
 
 target_compile_definitions(MeshLab2PluginFilterOpenVDB PRIVATE QT_NO_KEYWORDS)
