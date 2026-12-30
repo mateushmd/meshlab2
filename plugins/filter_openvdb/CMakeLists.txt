@@ -22,8 +22,9 @@ if (NOT TARGET OpenVDB::openvdb)
 endif()
 
 # A static OpenVDB leaves its private dependencies to the consumer: FindOpenVDB looks
-# Blosc up but does not put it on the target's link interface.
-find_package(blosc CONFIG REQUIRED)
+# Blosc up but does not put it on the target's link interface. A shared OpenVDB (Nix)
+# links Blosc itself, and its c-blosc ships no CMake package, so the lookup is optional.
+find_package(blosc CONFIG QUIET)
 
 add_library(MeshLab2PluginFilterOpenVDB STATIC
     openvdbfilterplugin.h
@@ -42,7 +43,7 @@ target_link_libraries(MeshLab2PluginFilterOpenVDB
         MeshLab2Core
         Qt6::Core
         OpenVDB::openvdb
-        $<IF:$<TARGET_EXISTS:blosc_static>,blosc_static,blosc_shared>
+        $<IF:$<TARGET_EXISTS:blosc_static>,blosc_static,$<TARGET_NAME_IF_EXISTS:blosc_shared>>
 )
 
 target_compile_definitions(MeshLab2PluginFilterOpenVDB PRIVATE QT_NO_KEYWORDS)

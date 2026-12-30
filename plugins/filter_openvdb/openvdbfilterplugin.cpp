@@ -7,8 +7,11 @@
 #include <vcg/complex/algorithms/create/platonic.h>
 #include <vcg/complex/algorithms/update/bounding.h>
 #include <vcg/complex/algorithms/update/normal.h>
+#include <Eigen/Core>
+#include <igl/fast_winding_number.h>
 #include <openvdb/openvdb.h>
 #include <openvdb/tools/MeshToVolume.h>
+#include <openvdb/util/NullInterrupter.h>
 #include <openvdb/tools/VolumeToMesh.h>
 #include <algorithm>
 #include <cmath>
@@ -113,11 +116,36 @@ MeshFilterRunResult OpenVDBFilterPlugin::runFilter(
         const openvdb::math::Transform::Ptr transform =
             openvdb::math::Transform::createLinearTransform(cellSize);
         const float bandWidth = float(std::max(3.0, std::abs(offset) / cellSize + 2.0));
-        openvdb::FloatGrid::Ptr grid = absDist
-            ? openvdb::tools::meshToUnsignedDistanceField<openvdb::FloatGrid>(
-                  *transform, points, triangles, std::vector<openvdb::Vec4I>(), bandWidth)
-            : openvdb::tools::meshToLevelSet<openvdb::FloatGrid>(
-                  *transform, points, triangles, bandWidth);
+        openvdb::FloatGrid::Ptr grid;
+        if (absDist) {
+            grid = openvdb::tools::meshToUnsignedDistanceField<openvdb::FloatGrid>(
+                *transform, points, triangles, std::vector<openvdb::Vec4I>(), bandWidth);
+        } else {
+            Eigen::MatrixXf V(points.size(), 3);
+            for (size_t i = 0; i < points.size(); ++i)
+                V.row(i) << points[i].x(), points[i].y(), points[i].z();
+            Eigen::MatrixXi F(triangles.size(), 3);
+            for (size_t i = 0; i < triangles.size(); ++i)
+                F.row(i) << int(triangles[i][0]), int(triangles[i][1]), int(triangles[i][2]);
+            igl::FastWindingNumberBVH windingTree;
+            igl::fast_winding_number(V, F, 2, windingTree);
+
+            std::vector<openvdb::Vec3s> indexPoints(points.size());
+            for (size_t i = 0; i < points.size(); ++i)
+                indexPoints[i] = openvdb::Vec3s(transform->worldToIndex(points[i]));
+            const openvdb::tools::QuadAndTriangleDataAdapter<openvdb::Vec3s, openvdb::Vec3I>
+                adapter(indexPoints, triangles);
+
+            const auto inside = [&windingTree, &transform](const openvdb::Coord &ijk) {
+                const openvdb::Vec3d p = transform->indexToWorld(ijk);
+                const Eigen::RowVector3f q(float(p.x()), float(p.y()), float(p.z()));
+                return igl::fast_winding_number(windingTree, 2.0f, q) > 0.5f;
+            };
+            openvdb::util::NullInterrupter interrupter;
+            grid = openvdb::tools::meshToVolume<openvdb::FloatGrid>(
+                interrupter, adapter, *transform, bandWidth, bandWidth, 0, nullptr,
+                inside, openvdb::tools::EVAL_EVERY_VOXEL);
+        }
 
         std::vector<openvdb::Vec3s> outPoints;
         std::vector<openvdb::Vec3I> outTriangles;
